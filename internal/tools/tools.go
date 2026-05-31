@@ -37,6 +37,7 @@ func New() *Registry {
 	r.register(readFile())
 	r.register(listDir())
 	r.register(searchCode())
+	r.register(gitDiff())
 	r.register(writeFile())
 	r.register(editFile())
 	r.register(runCommand())
@@ -198,6 +199,54 @@ func searchCode() *Tool {
 				return "", fmt.Errorf("ripgrep error (is rg installed?): %v", err)
 			}
 			return strings.TrimSpace(string(out)), nil
+		},
+	}
+}
+
+// ---- git_diff (read-only) ----
+
+func gitDiff() *Tool {
+	return &Tool{
+		Name:        "git_diff",
+		Description: "Show the git diff in the working directory. Read-only.",
+		Parameters: obj(map[string]any{
+			"path":   str("limit the diff to this path (optional)"),
+			"staged": map[string]any{"type": "boolean", "description": "show staged (cached) diff instead of unstaged"},
+			"ref":    str("compare the working tree against this ref, e.g. HEAD~1 or main (optional)"),
+		}),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Path   string `json:"path"`
+				Staged bool   `json:"staged"`
+				Ref    string `json:"ref"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			cmdArgs := []string{"diff"}
+			if a.Staged {
+				cmdArgs = append(cmdArgs, "--cached")
+			}
+			if a.Ref != "" {
+				cmdArgs = append(cmdArgs, a.Ref)
+			}
+			if a.Path != "" {
+				cmdArgs = append(cmdArgs, "--", a.Path)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, "git", cmdArgs...).CombinedOutput()
+			if err != nil && len(out) == 0 {
+				return "", fmt.Errorf("git diff failed: %v", err)
+			}
+			s := strings.TrimSpace(string(out))
+			if s == "" {
+				return "(no changes)", nil
+			}
+			if len(s) > 50000 {
+				s = s[:50000] + "\n... (diff truncated; narrow with path=)"
+			}
+			return s, nil
 		},
 	}
 }

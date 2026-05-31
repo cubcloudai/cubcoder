@@ -99,8 +99,16 @@ func main() {
 			ag.Reset()
 			fmt.Println(dim + "(conversation reset)" + reset)
 			continue
+		case line == "/model":
+			fmt.Println(dim + "current model: " + cfg.Model + reset)
+			continue
+		case strings.HasPrefix(line, "/model "):
+			cfg.Model = strings.TrimSpace(strings.TrimPrefix(line, "/model "))
+			ag.Provider = provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, cfg.Model)
+			fmt.Println(dim + "switched model → " + cfg.Model + reset)
+			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset  clear the conversation\n  /help   this help\n  exit    quit" + reset)
+			fmt.Println(dim + "  /reset        clear the conversation\n  /model [name] show or switch model\n  /help         this help\n  exit          quit" + reset)
 			continue
 		}
 		run(ag, line)

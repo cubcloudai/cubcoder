@@ -7,6 +7,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"cubcoder/internal/provider"
 	"cubcoder/internal/tools"
@@ -58,7 +59,25 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 	schemas := a.Tools.Schemas()
 
 	for i := 0; i < a.MaxIters; i++ {
-		resp, err := a.Provider.Chat(ctx, a.messages, schemas, a.OnText)
+		// Wrap the text stream: drop leading whitespace so turns don't open
+		// with blank lines, and track whether any real text was shown so we
+		// only emit a trailing newline (and skip it on tool-only turns).
+		printed := false
+		stream := func(delta string) {
+			if a.OnText == nil {
+				return
+			}
+			if !printed {
+				delta = strings.TrimLeft(delta, " \t\r\n")
+				if delta == "" {
+					return
+				}
+				printed = true
+			}
+			a.OnText(delta)
+		}
+
+		resp, err := a.Provider.Chat(ctx, a.messages, schemas, stream)
 		if err != nil {
 			return err
 		}
@@ -69,8 +88,8 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			Content:   resp.Content,
 			ToolCalls: resp.ToolCalls,
 		})
-		// End the streamed line so tool output / the prompt starts fresh.
-		if resp.Content != "" && a.OnText != nil {
+		// End the streamed line only if we actually printed text.
+		if printed && a.OnText != nil {
 			a.OnText("\n")
 		}
 
