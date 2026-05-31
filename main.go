@@ -79,7 +79,8 @@ func main() {
 	var (
 		url         = flag.String("url", "", "LiteLLM/OpenAI-compatible base URL (env CUBCODER_API_URL)")
 		key         = flag.String("key", "", "API key (env CUBCODER_API_KEY)")
-		model       = flag.String("model", "", "model name (env CUBCODER_MODEL)")
+		model       = flag.String("model", "", "model name (env CUBCODER_MODEL); a claude-* name uses the Claude backend")
+		anthKey     = flag.String("anthropic-key", "", "Anthropic API key (env CUBCODER_ANTHROPIC_KEY)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -90,12 +91,13 @@ func main() {
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *yes)
-	if cfg.APIKey == "" {
-		fmt.Fprintln(os.Stderr, dim+"warning: no API key set (use -key or CUBCODER_API_KEY)"+reset)
-	}
+	cfg := config.Load(*url, *key, *model, *anthKey, *yes)
 
-	p := provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, cfg.Model)
+	p, err := buildProvider(cfg, cfg.Model)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+		os.Exit(1)
+	}
 	ag := agent.New(p, tools.New())
 	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
 	stdin := bufio.NewReader(os.Stdin)
@@ -157,9 +159,15 @@ func main() {
 			fmt.Println(dim + "current model: " + cfg.Model + reset)
 			continue
 		case strings.HasPrefix(line, "/model "):
-			cfg.Model = strings.TrimSpace(strings.TrimPrefix(line, "/model "))
-			ag.Provider = provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, cfg.Model)
-			fmt.Println(dim + "switched model → " + cfg.Model + reset)
+			want := strings.TrimSpace(strings.TrimPrefix(line, "/model "))
+			np, err := buildProvider(cfg, want)
+			if err != nil {
+				fmt.Printf("%scan't switch: %v%s\n", red, err, reset)
+				continue
+			}
+			cfg.Model = want
+			ag.Provider = np
+			fmt.Println(dim + "switched → " + np.Name() + reset)
 			continue
 		case line == "/auto":
 			fmt.Println(dim + "auto-approve: " + onoff(cfg.AutoApprove) + reset)
@@ -178,6 +186,22 @@ func main() {
 		}
 		run(ag, line)
 	}
+}
+
+// buildProvider selects the backend by model name: a "claude*" model uses the
+// Anthropic backend (needs an Anthropic key); anything else uses the
+// OpenAI-compatible LiteLLM backend.
+func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
+	if strings.HasPrefix(strings.ToLower(model), "claude") {
+		if cfg.AnthropicKey == "" {
+			return nil, fmt.Errorf("model %q needs an Anthropic key (set -anthropic-key, CUBCODER_ANTHROPIC_KEY, or anthropic_api_key in config)", model)
+		}
+		return provider.NewAnthropic(cfg.AnthropicBaseURL, cfg.AnthropicKey, model), nil
+	}
+	if cfg.APIKey == "" {
+		fmt.Fprintln(os.Stderr, dim+"warning: no LiteLLM key set (use -key or CUBCODER_API_KEY)"+reset)
+	}
+	return provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, model), nil
 }
 
 func run(ag *agent.Agent, input string) {
