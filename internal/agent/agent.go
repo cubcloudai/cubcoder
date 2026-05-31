@@ -1,0 +1,113 @@
+// Package agent runs the model-driven tool loop: send the conversation plus
+// tool schemas to the provider, execute any tool calls locally (gated by a
+// permission callback for mutating tools), feed results back, repeat until the
+// model returns a final answer.
+package agent
+
+import (
+	"context"
+	"fmt"
+
+	"cubcoder/internal/provider"
+	"cubcoder/internal/tools"
+)
+
+const SystemPrompt = `You are cubcoder, a coding assistant running locally in the user's working directory.
+
+You have tools to read, search, write, and edit files and to run shell commands. They operate on the user's real files in the current directory. Use read_file and search_code to understand the code before changing it. Prefer edit_file over write_file for changes to existing files. Run commands to build and test your work.
+
+Rules:
+- Do not invent file contents or command output. Use the tools and read the real results.
+- Make minimal, correct changes that match the surrounding code.
+- Stop and give a short final summary once the task is done.
+- Be concise.`
+
+// Agent owns the conversation and drives the loop.
+type Agent struct {
+	Provider provider.Provider
+	Tools    *tools.Registry
+	MaxIters int
+
+	// Confirm gates mutating tools (write/edit/run). Return false to deny.
+	Confirm func(toolName, args string) bool
+	// Output hooks.
+	OnText       func(delta string) // streamed assistant text
+	OnToolCall   func(name, args string)
+	OnToolResult func(name, result string)
+
+	messages []provider.Message
+}
+
+func New(p provider.Provider, t *tools.Registry) *Agent {
+	return &Agent{
+		Provider: p,
+		Tools:    t,
+		MaxIters: 30,
+		messages: []provider.Message{{Role: "system", Content: SystemPrompt}},
+	}
+}
+
+// Reset clears the conversation back to a fresh system prompt.
+func (a *Agent) Reset() {
+	a.messages = []provider.Message{{Role: "system", Content: SystemPrompt}}
+}
+
+// Run sends one user turn and drives the tool loop to a final answer.
+func (a *Agent) Run(ctx context.Context, userInput string) error {
+	a.messages = append(a.messages, provider.Message{Role: "user", Content: userInput})
+	schemas := a.Tools.Schemas()
+
+	for i := 0; i < a.MaxIters; i++ {
+		resp, err := a.Provider.Chat(ctx, a.messages, schemas, a.OnText)
+		if err != nil {
+			return err
+		}
+
+		// Record the assistant turn (text + any tool calls).
+		a.messages = append(a.messages, provider.Message{
+			Role:      "assistant",
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
+		// End the streamed line so tool output / the prompt starts fresh.
+		if resp.Content != "" && a.OnText != nil {
+			a.OnText("\n")
+		}
+
+		if len(resp.ToolCalls) == 0 {
+			return nil // final answer
+		}
+
+		for _, tc := range resp.ToolCalls {
+			result := a.dispatch(tc)
+			a.messages = append(a.messages, provider.Message{
+				Role:       "tool",
+				Content:    result,
+				ToolCallID: tc.ID,
+				Name:       tc.Name,
+			})
+		}
+	}
+	return fmt.Errorf("stopped after %d iterations without finishing", a.MaxIters)
+}
+
+func (a *Agent) dispatch(tc provider.ToolCall) string {
+	if a.OnToolCall != nil {
+		a.OnToolCall(tc.Name, tc.Args)
+	}
+	tool, ok := a.Tools.Get(tc.Name)
+	if !ok {
+		return fmt.Sprintf("Error: unknown tool %q", tc.Name)
+	}
+	if tool.Mutating && a.Confirm != nil && !a.Confirm(tc.Name, tc.Args) {
+		return "Error: the user denied permission to run this tool."
+	}
+	out, err := tool.Run(tc.Args)
+	if err != nil {
+		out = "Error: " + err.Error()
+	}
+	if a.OnToolResult != nil {
+		a.OnToolResult(tc.Name, out)
+	}
+	return out
+}

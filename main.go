@@ -1,0 +1,160 @@
+// cubcoder — a local coding agent that drives the CubCloud local model (via
+// the LiteLLM gateway) with a Claude-Code-style tool loop. Single static
+// binary; ships on client VMs. MVP: local model only.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"cubcoder/internal/agent"
+	"cubcoder/internal/config"
+	"cubcoder/internal/provider"
+	"cubcoder/internal/tools"
+)
+
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
+const (
+	dim    = "\033[2m"
+	cyan   = "\033[36m"
+	green  = "\033[32m"
+	red    = "\033[31m"
+	yellow = "\033[33m"
+	reset  = "\033[0m"
+)
+
+func main() {
+	var (
+		url         = flag.String("url", "", "LiteLLM/OpenAI-compatible base URL (env CUBCODER_API_URL)")
+		key         = flag.String("key", "", "API key (env CUBCODER_API_KEY)")
+		model       = flag.String("model", "", "model name (env CUBCODER_MODEL)")
+		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
+		showVersion = flag.Bool("version", false, "print version and exit")
+	)
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("cubcoder", version)
+		return
+	}
+
+	cfg := config.Load(*url, *key, *model, *yes)
+	if cfg.APIKey == "" {
+		fmt.Fprintln(os.Stderr, dim+"warning: no API key set (use -key or CUBCODER_API_KEY)"+reset)
+	}
+
+	p := provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, cfg.Model)
+	ag := agent.New(p, tools.New())
+	stdin := bufio.NewReader(os.Stdin)
+
+	ag.OnText = func(delta string) { fmt.Print(delta) }
+	ag.OnToolCall = func(name, args string) {
+		fmt.Printf("%s→ %s%s %s%s%s\n", cyan, name, reset, dim, truncate(oneLine(args), 100), reset)
+	}
+	ag.OnToolResult = func(name, result string) {
+		fmt.Printf("%s  %s%s\n", dim, truncate(oneLine(result), 120), reset)
+	}
+	ag.Confirm = func(name, args string) bool {
+		if cfg.AutoApprove {
+			return true
+		}
+		fmt.Print(preview(name, args))
+		fmt.Printf("%sallow %s? [y/N] %s", green, name, reset)
+		line, _ := stdin.ReadString('\n')
+		s := strings.ToLower(strings.TrimSpace(line))
+		return s == "y" || s == "yes"
+	}
+
+	fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
+
+	// One-shot mode: prompt passed as args.
+	if args := flag.Args(); len(args) > 0 {
+		run(ag, strings.Join(args, " "))
+		return
+	}
+
+	// Interactive REPL.
+	fmt.Println(dim + "interactive — type a request; /reset to clear, /help, Ctrl-D to exit" + reset)
+	for {
+		fmt.Print(cyan + "› " + reset)
+		line, err := stdin.ReadString('\n')
+		if err != nil { // EOF
+			fmt.Println()
+			return
+		}
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+			continue
+		case line == "exit" || line == "quit":
+			return
+		case line == "/reset":
+			ag.Reset()
+			fmt.Println(dim + "(conversation reset)" + reset)
+			continue
+		case line == "/help":
+			fmt.Println(dim + "  /reset  clear the conversation\n  /help   this help\n  exit    quit" + reset)
+			continue
+		}
+		run(ag, line)
+	}
+}
+
+func run(ag *agent.Agent, input string) {
+	if err := ag.Run(context.Background(), input); err != nil {
+		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+	}
+}
+
+// preview renders what a mutating tool will do, before the confirm prompt.
+func preview(name, args string) string {
+	var b strings.Builder
+	switch name {
+	case "write_file":
+		var a struct{ Path, Content string }
+		_ = json.Unmarshal([]byte(args), &a)
+		fmt.Fprintf(&b, "%swrite %s%s\n", yellow, a.Path, reset)
+		for _, ln := range head(a.Content, 14) {
+			fmt.Fprintf(&b, "%s+ %s%s\n", green, ln, reset)
+		}
+	case "edit_file":
+		var a struct{ Path, Search, Replace string }
+		_ = json.Unmarshal([]byte(args), &a)
+		fmt.Fprintf(&b, "%sedit %s%s\n", yellow, a.Path, reset)
+		for _, ln := range head(a.Search, 10) {
+			fmt.Fprintf(&b, "%s- %s%s\n", red, ln, reset)
+		}
+		for _, ln := range head(a.Replace, 10) {
+			fmt.Fprintf(&b, "%s+ %s%s\n", green, ln, reset)
+		}
+	case "run_command":
+		var a struct{ Command string }
+		_ = json.Unmarshal([]byte(args), &a)
+		fmt.Fprintf(&b, "%s$ %s%s\n", yellow, a.Command, reset)
+	}
+	return b.String()
+}
+
+func head(s string, n int) []string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = append(lines[:n], fmt.Sprintf("… (%d more lines)", len(lines)-n))
+	}
+	return lines
+}
+
+func oneLine(s string) string { return strings.ReplaceAll(s, "\n", " ") }
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}

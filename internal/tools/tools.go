@@ -1,0 +1,308 @@
+// Package tools implements cubcoder's local coding tools. Unlike cubgraph's
+// server-side, workspace-jailed tools, these operate on the user's current
+// working directory — cubcoder is a local harness, like Claude Code.
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"cubcoder/internal/provider"
+)
+
+// Tool is one callable tool.
+type Tool struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+	Mutating    bool // writes files or runs commands → needs permission
+	Run         func(args string) (string, error)
+}
+
+// Registry holds the available tools.
+type Registry struct {
+	tools map[string]*Tool
+	order []string
+}
+
+func New() *Registry {
+	r := &Registry{tools: map[string]*Tool{}}
+	r.register(readFile())
+	r.register(listDir())
+	r.register(searchCode())
+	r.register(writeFile())
+	r.register(editFile())
+	r.register(runCommand())
+	return r
+}
+
+func (r *Registry) register(t *Tool) {
+	r.tools[t.Name] = t
+	r.order = append(r.order, t.Name)
+}
+
+func (r *Registry) Get(name string) (*Tool, bool) { t, ok := r.tools[name]; return t, ok }
+
+// Schemas returns the tool definitions to advertise to the model.
+func (r *Registry) Schemas() []provider.ToolSchema {
+	var out []provider.ToolSchema
+	for _, n := range r.order {
+		t := r.tools[n]
+		out = append(out, provider.ToolSchema{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
+	}
+	return out
+}
+
+// ---- helpers ----
+
+func obj(props map[string]any, required ...string) map[string]any {
+	m := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		m["required"] = required
+	}
+	return m
+}
+func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+func intp(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
+
+func parse(args string, dst any) error {
+	if strings.TrimSpace(args) == "" {
+		args = "{}"
+	}
+	return json.Unmarshal([]byte(args), dst)
+}
+
+// ---- read_file ----
+
+func readFile() *Tool {
+	return &Tool{
+		Name:        "read_file",
+		Description: "Read a text file from the working directory and return it with line numbers.",
+		Parameters: obj(map[string]any{
+			"path":   str("file path, relative to the working directory or absolute"),
+			"offset": intp("1-indexed line to start from (optional)"),
+			"limit":  intp("max lines to return (optional, default 2000)"),
+		}, "path"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Path   string `json:"path"`
+				Offset int    `json:"offset"`
+				Limit  int    `json:"limit"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			data, err := os.ReadFile(a.Path)
+			if err != nil {
+				return "", err
+			}
+			lines := strings.Split(string(data), "\n")
+			start := a.Offset
+			if start < 1 {
+				start = 1
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 2000
+			}
+			end := start - 1 + limit
+			if end > len(lines) {
+				end = len(lines)
+			}
+			var b strings.Builder
+			for i := start - 1; i < end; i++ {
+				fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
+			}
+			if end < len(lines) {
+				fmt.Fprintf(&b, "... (%d more lines; call again with offset=%d)\n", len(lines)-end, end+1)
+			}
+			return b.String(), nil
+		},
+	}
+}
+
+// ---- list_dir ----
+
+func listDir() *Tool {
+	return &Tool{
+		Name:        "list_dir",
+		Description: "List directory contents. Directories are suffixed with /.",
+		Parameters:  obj(map[string]any{"path": str("directory to list; defaults to .")}),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Path string `json:"path"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			if a.Path == "" {
+				a.Path = "."
+			}
+			entries, err := os.ReadDir(a.Path)
+			if err != nil {
+				return "", err
+			}
+			var names []string
+			for _, e := range entries {
+				n := e.Name()
+				if e.IsDir() {
+					n += "/"
+				}
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			if len(names) == 0 {
+				return "(empty directory)", nil
+			}
+			return strings.Join(names, "\n"), nil
+		},
+	}
+}
+
+// ---- search_code (ripgrep) ----
+
+func searchCode() *Tool {
+	return &Tool{
+		Name:        "search_code",
+		Description: "Search the working directory with ripgrep. Returns path:line:text matches.",
+		Parameters: obj(map[string]any{
+			"pattern": str("regex pattern (ripgrep syntax)"),
+			"path":    str("directory or file to search; defaults to ."),
+		}, "pattern"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Pattern string `json:"pattern"`
+				Path    string `json:"path"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			if a.Path == "" {
+				a.Path = "."
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "rg", "--no-heading", "--line-number", "--color=never", "--max-count=50", "--", a.Pattern, a.Path)
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 1 {
+				return "(no matches)", nil
+			}
+			if err != nil && len(out) == 0 {
+				return "", fmt.Errorf("ripgrep error (is rg installed?): %v", err)
+			}
+			return strings.TrimSpace(string(out)), nil
+		},
+	}
+}
+
+// ---- write_file ----
+
+func writeFile() *Tool {
+	return &Tool{
+		Name:        "write_file",
+		Description: "Create or overwrite a file. Creates parent directories as needed.",
+		Mutating:    true,
+		Parameters: obj(map[string]any{
+			"path":    str("file path"),
+			"content": str("full file contents"),
+		}, "path", "content"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			if dir := filepath.Dir(a.Path); dir != "" {
+				_ = os.MkdirAll(dir, 0o755)
+			}
+			if err := os.WriteFile(a.Path, []byte(a.Content), 0o644); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), a.Path), nil
+		},
+	}
+}
+
+// ---- edit_file (unique search/replace) ----
+
+func editFile() *Tool {
+	return &Tool{
+		Name:        "edit_file",
+		Description: "Replace an exact, unique snippet in a file. 'search' must match exactly once.",
+		Mutating:    true,
+		Parameters: obj(map[string]any{
+			"path":    str("file path"),
+			"search":  str("exact text to find (must be unique in the file)"),
+			"replace": str("replacement text"),
+		}, "path", "search", "replace"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Path    string `json:"path"`
+				Search  string `json:"search"`
+				Replace string `json:"replace"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			data, err := os.ReadFile(a.Path)
+			if err != nil {
+				return "", err
+			}
+			content := string(data)
+			n := strings.Count(content, a.Search)
+			if n == 0 {
+				return "", fmt.Errorf("search text not found in %s", a.Path)
+			}
+			if n > 1 {
+				return "", fmt.Errorf("search text matches %d places in %s; add context to make it unique", n, a.Path)
+			}
+			updated := strings.Replace(content, a.Search, a.Replace, 1)
+			if err := os.WriteFile(a.Path, []byte(updated), 0o644); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("edited %s", a.Path), nil
+		},
+	}
+}
+
+// ---- run_command ----
+
+func runCommand() *Tool {
+	return &Tool{
+		Name:        "run_command",
+		Description: "Run a shell command in the working directory (sh -c). 120s timeout.",
+		Mutating:    true,
+		Parameters:  obj(map[string]any{"command": str("shell command line")}, "command"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Command string `json:"command"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.Command)
+			out, err := cmd.CombinedOutput()
+			code := 0
+			if cmd.ProcessState != nil {
+				code = cmd.ProcessState.ExitCode()
+			}
+			res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(string(out), "\n"))
+			if ctx.Err() == context.DeadlineExceeded {
+				res += "\n(command timed out after 120s)"
+			}
+			_ = err
+			return res, nil
+		},
+	}
+}
