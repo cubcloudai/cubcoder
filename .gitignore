@@ -2,3 +2,5 @@
 *.exe
 /dist/*
 !/dist/cubcoder-linux-amd64
+!/dist/cubcoder-darwin-arm64
+!/dist/cubcoder-darwin-amd64

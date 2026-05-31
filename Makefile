@@ -19,7 +19,7 @@ test:
 	go test ./...
 
 ## cross: build binaries for common targets into dist/
-cross: dist/$(BINARY)-linux-amd64 dist/$(BINARY)-linux-arm64 dist/$(BINARY)-darwin-arm64
+cross: dist/$(BINARY)-linux-amd64 dist/$(BINARY)-linux-arm64 dist/$(BINARY)-darwin-arm64 dist/$(BINARY)-darwin-amd64
 
 dist/$(BINARY)-linux-amd64: $(GOFILES)
 	GOOS=linux GOARCH=amd64 $(GOBUILD) -o $@ .
@@ -27,6 +27,8 @@ dist/$(BINARY)-linux-arm64: $(GOFILES)
 	GOOS=linux GOARCH=arm64 $(GOBUILD) -o $@ .
 dist/$(BINARY)-darwin-arm64: $(GOFILES)
 	GOOS=darwin GOARCH=arm64 $(GOBUILD) -o $@ .
+dist/$(BINARY)-darwin-amd64: $(GOFILES)
+	GOOS=darwin GOARCH=amd64 $(GOBUILD) -o $@ .
 
 ## dist: the binary client VMs run (linux/amd64)
 dist: dist/$(BINARY)-linux-amd64
