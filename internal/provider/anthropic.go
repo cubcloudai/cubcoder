@@ -18,20 +18,22 @@ import (
 // tool_result blocks inside a user turn, and a distinct streaming schema.
 // Prompt caching is applied to the stable system+tools prefix.
 type Anthropic struct {
-	BaseURL   string
-	APIKey    string
-	Model     string
-	MaxTokens int
-	HTTP      *http.Client
+	BaseURL      string
+	APIKey       string
+	Model        string
+	MaxTokens    int
+	ContextLimit int // total context window; caps output to fit. 0 = unknown
+	HTTP         *http.Client
 }
 
 func NewAnthropic(baseURL, apiKey, model string) *Anthropic {
 	return &Anthropic{
-		BaseURL:   strings.TrimRight(baseURL, "/"),
-		APIKey:    apiKey,
-		Model:     model,
-		MaxTokens: 32768,
-		HTTP:      &http.Client{Timeout: 300 * time.Second},
+		BaseURL:      strings.TrimRight(baseURL, "/"),
+		APIKey:       apiKey,
+		Model:        model,
+		MaxTokens:    32768,
+		ContextLimit: 200000, // Claude default window
+		HTTP:         &http.Client{Timeout: 300 * time.Second},
 	}
 }
 
@@ -76,7 +78,12 @@ type antRequest struct {
 }
 
 func (a *Anthropic) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
-	req := antRequest{Model: a.Model, MaxTokens: a.MaxTokens, Stream: true}
+	inputEst := EstimateInputTokens(messages, tools)
+	maxTok, ok := CapOutputTokens(a.MaxTokens, a.ContextLimit, inputEst)
+	if !ok {
+		return nil, fmt.Errorf("context window nearly full (~%d of %d input tokens used); clear the conversation with /reset or narrow the task", inputEst, a.ContextLimit)
+	}
+	req := antRequest{Model: a.Model, MaxTokens: maxTok, Stream: true}
 
 	// System: concatenate any system messages; cache the prefix.
 	var sysParts []string

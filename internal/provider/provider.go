@@ -4,7 +4,10 @@
 // behind the same interface.
 package provider
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 // Message is a provider-agnostic chat message.
 type Message struct {
@@ -42,6 +45,57 @@ type Response struct {
 
 // StreamFunc receives assistant text as it streams. May be nil.
 type StreamFunc func(textDelta string)
+
+// Token-budget tuning. The input estimate is deliberately rough: we don't ship
+// the model's tokenizer, so we overestimate (code packs more tokens per byte
+// than prose) and keep a margin for chat-template overhead the estimate misses.
+const (
+	estCharsPerToken = 3    // bytes per token; low ⇒ overestimate input ⇒ safer cap
+	estPerMessage    = 4    // structural tokens (role markers, wrappers) per message
+	budgetMargin     = 4096 // headroom for estimation error and template overhead
+	budgetFloor      = 512  // below this, a turn isn't worth sending
+)
+
+// EstimateInputTokens approximates the prompt size of a turn so a provider can
+// shrink its output cap to fit the model's context window. It counts message
+// and tool-schema bytes, converts at a conservative ratio, and adds per-message
+// structural overhead. It overestimates on purpose; exact accounting would need
+// the model's own tokenizer.
+func EstimateInputTokens(messages []Message, tools []ToolSchema) int {
+	chars := 0
+	for _, m := range messages {
+		chars += len(m.Role) + len(m.Content) + len(m.Name) + len(m.ToolCallID)
+		for _, tc := range m.ToolCalls {
+			chars += len(tc.ID) + len(tc.Name) + len(tc.Args)
+		}
+	}
+	for _, t := range tools {
+		chars += len(t.Name) + len(t.Description)
+		if b, err := json.Marshal(t.Parameters); err == nil {
+			chars += len(b)
+		}
+	}
+	return chars/estCharsPerToken + len(messages)*estPerMessage
+}
+
+// CapOutputTokens returns how many output tokens to request: the configured
+// ceiling, shrunk to whatever the context window has left after the input. A
+// contextLimit of 0 means "unknown" and the configured value passes through. ok
+// is false when the remaining budget is below budgetFloor — the caller should
+// surface a clear "context full" error rather than send a doomed request.
+func CapOutputTokens(configured, contextLimit, inputTokens int) (max int, ok bool) {
+	if contextLimit <= 0 {
+		return configured, true
+	}
+	max = configured
+	if budget := contextLimit - inputTokens - budgetMargin; budget < max {
+		max = budget
+	}
+	if max < budgetFloor {
+		return max, false
+	}
+	return max, true
+}
 
 // Provider is a model backend.
 type Provider interface {

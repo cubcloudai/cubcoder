@@ -15,20 +15,22 @@ import (
 // OpenAI is an OpenAI-compatible chat client. Points at the LiteLLM gateway
 // (which speaks the OpenAI wire format) for the local model.
 type OpenAI struct {
-	BaseURL   string // e.g. http://10.10.20.20:8080/v1
-	APIKey    string
-	Model     string
-	MaxTokens int // output cap; 0 lets the server decide
-	HTTP      *http.Client
+	BaseURL      string // e.g. http://10.10.20.20:8080/v1
+	APIKey       string
+	Model        string
+	MaxTokens    int // output cap ceiling; 0 lets the server decide
+	ContextLimit int // total context window; caps output to fit. 0 = unknown
+	HTTP         *http.Client
 }
 
 func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 	return &OpenAI{
-		BaseURL:   strings.TrimRight(baseURL, "/"),
-		APIKey:    apiKey,
-		Model:     model,
-		MaxTokens: 32768, // override LiteLLM's 4096 fallback so writes aren't truncated mid-call
-		HTTP:      &http.Client{Timeout: 300 * time.Second},
+		BaseURL:      strings.TrimRight(baseURL, "/"),
+		APIKey:       apiKey,
+		Model:        model,
+		MaxTokens:    32768,  // override LiteLLM's 4096 fallback so writes aren't truncated mid-call
+		ContextLimit: 262144, // local Qwen native context; shrinks MaxTokens as the convo fills
+		HTTP:         &http.Client{Timeout: 300 * time.Second},
 	}
 }
 
@@ -93,7 +95,7 @@ type oaiStreamChunk struct {
 }
 
 func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
-	req := oaiRequest{Model: o.Model, MaxTokens: o.MaxTokens, Stream: true}
+	req := oaiRequest{Model: o.Model, Stream: true}
 	for _, m := range messages {
 		om := oaiMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
 		for _, tc := range m.ToolCalls {
@@ -117,6 +119,13 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 	if len(tools) > 0 {
 		req.ToolChoice = "auto"
 	}
+
+	inputEst := EstimateInputTokens(messages, tools)
+	maxTok, ok := CapOutputTokens(o.MaxTokens, o.ContextLimit, inputEst)
+	if !ok {
+		return nil, fmt.Errorf("context window nearly full (~%d of %d input tokens used); clear the conversation with /reset or narrow the task", inputEst, o.ContextLimit)
+	}
+	req.MaxTokens = maxTok
 
 	body, err := json.Marshal(req)
 	if err != nil {

@@ -82,6 +82,7 @@ func main() {
 		model       = flag.String("model", "", "model name (env CUBCODER_MODEL); a claude-* name uses the Claude backend")
 		anthKey     = flag.String("anthropic-key", "", "Anthropic API key (env CUBCODER_ANTHROPIC_KEY)")
 		maxTokens   = flag.Int("max-tokens", 0, "output token cap per turn (env CUBCODER_MAX_TOKENS; default 32768)")
+		ctxLimit    = flag.Int("context-limit", 0, "total context window; caps output to fit (env CUBCODER_CONTEXT_LIMIT; default per backend)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -92,7 +93,7 @@ func main() {
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *yes)
+	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *yes)
 
 	p, err := buildProvider(cfg, cfg.Model)
 	if err != nil {
@@ -201,6 +202,9 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 		if cfg.MaxTokens > 0 {
 			c.MaxTokens = cfg.MaxTokens
 		}
+		if cfg.ContextLimit > 0 {
+			c.ContextLimit = cfg.ContextLimit
+		}
 		return c, nil
 	}
 	if cfg.APIKey == "" {
@@ -209,6 +213,9 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 	o := provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, model)
 	if cfg.MaxTokens > 0 {
 		o.MaxTokens = cfg.MaxTokens
+	}
+	if cfg.ContextLimit > 0 {
+		o.ContextLimit = cfg.ContextLimit
 	}
 	return o, nil
 }

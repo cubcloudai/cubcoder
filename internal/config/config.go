@@ -11,11 +11,12 @@ import (
 )
 
 type Config struct {
-	BaseURL     string // LiteLLM/OpenAI-compatible base, ending in /v1
-	APIKey      string // engagement virtual key
-	Model       string
-	MaxTokens   int  // output token cap per turn
-	AutoApprove bool // skip permission prompts for writes/commands
+	BaseURL      string // LiteLLM/OpenAI-compatible base, ending in /v1
+	APIKey       string // engagement virtual key
+	Model        string
+	MaxTokens    int  // output token cap per turn
+	ContextLimit int  // total context window; 0 = use the backend's own default
+	AutoApprove  bool // skip permission prompts for writes/commands
 
 	// Claude (Anthropic) backend — used when the model name starts with "claude".
 	AnthropicKey     string
@@ -38,6 +39,7 @@ type fileConfig struct {
 	APIKey           string `json:"api_key"`
 	Model            string `json:"model"`
 	MaxTokens        int    `json:"max_tokens"`
+	ContextLimit     int    `json:"context_limit"`
 	AnthropicKey     string `json:"anthropic_api_key"`
 	AnthropicBaseURL string `json:"anthropic_base_url"`
 }
@@ -61,13 +63,14 @@ func loadFile() fileConfig {
 }
 
 // Load resolves config: explicit args > CUBCODER_* env > config file > defaults.
-func Load(baseURL, apiKey, model, anthropicKey string, maxTokens int, autoApprove bool) Config {
+func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit int, autoApprove bool) Config {
 	fc := loadFile()
 	return Config{
 		BaseURL:          firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), fc.BaseURL, DefaultBaseURL),
 		APIKey:           firstNonEmpty(apiKey, os.Getenv("CUBCODER_API_KEY"), fc.APIKey),
 		Model:            firstNonEmpty(model, os.Getenv("CUBCODER_MODEL"), fc.Model, DefaultModel),
 		MaxTokens:        firstPositive(maxTokens, atoi(os.Getenv("CUBCODER_MAX_TOKENS")), fc.MaxTokens, DefaultMaxTokens),
+		ContextLimit:     firstPositive(contextLimit, atoi(os.Getenv("CUBCODER_CONTEXT_LIMIT")), fc.ContextLimit), // 0 ⇒ backend default
 		AutoApprove:      autoApprove,
 		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), fc.AnthropicKey),
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),
