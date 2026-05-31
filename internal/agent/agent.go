@@ -35,8 +35,27 @@ type Agent struct {
 	OnText       func(delta string) // streamed assistant text
 	OnToolCall   func(name, args string)
 	OnToolResult func(name, result string)
+	// Spinner shows progress while waiting on the model or a running tool.
+	Spinner Spinner
 
 	messages []provider.Message
+}
+
+// Spinner is an in-place progress indicator. Implementations live in the UI.
+type Spinner interface {
+	Start(label string)
+	Stop()
+}
+
+func (a *Agent) spin(label string) {
+	if a.Spinner != nil {
+		a.Spinner.Start(label)
+	}
+}
+func (a *Agent) spinStop() {
+	if a.Spinner != nil {
+		a.Spinner.Stop()
+	}
 }
 
 func New(p provider.Provider, t *tools.Registry) *Agent {
@@ -73,11 +92,14 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 					return
 				}
 				printed = true
+				a.spinStop() // clear "thinking" before the first text
 			}
 			a.OnText(delta)
 		}
 
+		a.spin("thinking")
 		resp, err := a.Provider.Chat(ctx, a.messages, schemas, stream)
+		a.spinStop() // also covers tool-only turns (no text streamed)
 		if err != nil {
 			return err
 		}
@@ -121,7 +143,9 @@ func (a *Agent) dispatch(tc provider.ToolCall) string {
 	if tool.Mutating && a.Confirm != nil && !a.Confirm(tc.Name, tc.Args) {
 		return "Error: the user denied permission to run this tool."
 	}
+	a.spin("running " + tc.Name)
 	out, err := tool.Run(tc.Args)
+	a.spinStop()
 	if err != nil {
 		out = "Error: " + err.Error()
 	}

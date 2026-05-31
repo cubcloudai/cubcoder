@@ -11,12 +11,57 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"cubcoder/internal/agent"
 	"cubcoder/internal/config"
 	"cubcoder/internal/provider"
 	"cubcoder/internal/tools"
 )
+
+// spinner is an in-place progress indicator. Start/Stop are called from a
+// single goroutine (the agent loop), so they need no locking between them; the
+// only concurrency is the ticker goroutine, which Stop joins before returning.
+type spinner struct {
+	enabled bool
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func (s *spinner) Start(label string) {
+	if !s.enabled {
+		return
+	}
+	s.Stop() // clear any previous
+	s.stop = make(chan struct{})
+	s.done = make(chan struct{})
+	go func() {
+		frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+		t := time.NewTicker(100 * time.Millisecond)
+		defer t.Stop()
+		i := 0
+		for {
+			select {
+			case <-s.stop:
+				fmt.Print("\r\033[K") // clear the line
+				close(s.done)
+				return
+			case <-t.C:
+				fmt.Printf("\r%s%c %s…%s", dim, frames[i%len(frames)], label, reset)
+				i++
+			}
+		}
+	}()
+}
+
+func (s *spinner) Stop() {
+	if s.stop == nil {
+		return
+	}
+	close(s.stop)
+	<-s.done
+	s.stop = nil
+}
 
 // version is set at build time via -ldflags "-X main.version=...".
 var version = "dev"
@@ -52,6 +97,7 @@ func main() {
 
 	p := provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, cfg.Model)
 	ag := agent.New(p, tools.New())
+	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
 	stdin := bufio.NewReader(os.Stdin)
 
 	ag.OnText = func(delta string) { fmt.Print(delta) }
@@ -156,6 +202,14 @@ func head(s string, n int) []string {
 		lines = append(lines[:n], fmt.Sprintf("… (%d more lines)", len(lines)-n))
 	}
 	return lines
+}
+
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
 }
 
 func oneLine(s string) string { return strings.ReplaceAll(s, "\n", " ") }
