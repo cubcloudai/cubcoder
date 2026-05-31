@@ -81,6 +81,7 @@ func main() {
 		key         = flag.String("key", "", "API key (env CUBCODER_API_KEY)")
 		model       = flag.String("model", "", "model name (env CUBCODER_MODEL); a claude-* name uses the Claude backend")
 		anthKey     = flag.String("anthropic-key", "", "Anthropic API key (env CUBCODER_ANTHROPIC_KEY)")
+		maxTokens   = flag.Int("max-tokens", 0, "output token cap per turn (env CUBCODER_MAX_TOKENS; default 32768)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -91,7 +92,7 @@ func main() {
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *yes)
+	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *yes)
 
 	p, err := buildProvider(cfg, cfg.Model)
 	if err != nil {
@@ -196,12 +197,20 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 		if cfg.AnthropicKey == "" {
 			return nil, fmt.Errorf("model %q needs an Anthropic key (set -anthropic-key, CUBCODER_ANTHROPIC_KEY, or anthropic_api_key in config)", model)
 		}
-		return provider.NewAnthropic(cfg.AnthropicBaseURL, cfg.AnthropicKey, model), nil
+		c := provider.NewAnthropic(cfg.AnthropicBaseURL, cfg.AnthropicKey, model)
+		if cfg.MaxTokens > 0 {
+			c.MaxTokens = cfg.MaxTokens
+		}
+		return c, nil
 	}
 	if cfg.APIKey == "" {
 		fmt.Fprintln(os.Stderr, dim+"warning: no LiteLLM key set (use -key or CUBCODER_API_KEY)"+reset)
 	}
-	return provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, model), nil
+	o := provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, model)
+	if cfg.MaxTokens > 0 {
+		o.MaxTokens = cfg.MaxTokens
+	}
+	return o, nil
 }
 
 func run(ag *agent.Agent, input string) {

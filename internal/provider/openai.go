@@ -15,18 +15,20 @@ import (
 // OpenAI is an OpenAI-compatible chat client. Points at the LiteLLM gateway
 // (which speaks the OpenAI wire format) for the local model.
 type OpenAI struct {
-	BaseURL string // e.g. http://10.10.20.20:8080/v1
-	APIKey  string
-	Model   string
-	HTTP    *http.Client
+	BaseURL   string // e.g. http://10.10.20.20:8080/v1
+	APIKey    string
+	Model     string
+	MaxTokens int // output cap; 0 lets the server decide
+	HTTP      *http.Client
 }
 
 func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 	return &OpenAI{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		APIKey:  apiKey,
-		Model:   model,
-		HTTP:    &http.Client{Timeout: 300 * time.Second},
+		BaseURL:   strings.TrimRight(baseURL, "/"),
+		APIKey:    apiKey,
+		Model:     model,
+		MaxTokens: 32768, // override LiteLLM's 4096 fallback so writes aren't truncated mid-call
+		HTTP:      &http.Client{Timeout: 300 * time.Second},
 	}
 }
 
@@ -65,6 +67,7 @@ type oaiRequest struct {
 	Messages   []oaiMessage `json:"messages"`
 	Tools      []oaiTool    `json:"tools,omitempty"`
 	ToolChoice string       `json:"tool_choice,omitempty"`
+	MaxTokens  int          `json:"max_tokens,omitempty"`
 	Stream     bool         `json:"stream"`
 }
 
@@ -82,6 +85,7 @@ type oaiStreamChunk struct {
 				} `json:"function"`
 			} `json:"tool_calls"`
 		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -89,7 +93,7 @@ type oaiStreamChunk struct {
 }
 
 func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
-	req := oaiRequest{Model: o.Model, Stream: true}
+	req := oaiRequest{Model: o.Model, MaxTokens: o.MaxTokens, Stream: true}
 	for _, m := range messages {
 		om := oaiMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
 		for _, tc := range m.ToolCalls {
@@ -145,6 +149,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		args     strings.Builder
 	}
 	var calls []*acc
+	var finishReason string
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -166,6 +171,9 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		}
 		if len(chunk.Choices) == 0 {
 			continue
+		}
+		if fr := chunk.Choices[0].FinishReason; fr != "" {
+			finishReason = fr
 		}
 		d := chunk.Choices[0].Delta
 		if d.Content != "" {
@@ -192,7 +200,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		return nil, fmt.Errorf("stream read: %w", err)
 	}
 
-	r := &Response{Content: content.String()}
+	r := &Response{Content: content.String(), Truncated: finishReason == "length"}
 	for _, a := range calls {
 		if a.name == "" {
 			continue

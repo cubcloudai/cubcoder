@@ -30,7 +30,7 @@ func NewAnthropic(baseURL, apiKey, model string) *Anthropic {
 		BaseURL:   strings.TrimRight(baseURL, "/"),
 		APIKey:    apiKey,
 		Model:     model,
-		MaxTokens: 4096,
+		MaxTokens: 32768,
 		HTTP:      &http.Client{Timeout: 300 * time.Second},
 	}
 }
@@ -175,6 +175,7 @@ type antStreamEvent struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
 		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"` // carried on message_delta events
 	} `json:"delta"`
 	Error *struct {
 		Message string `json:"message"`
@@ -189,6 +190,7 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 		buf  strings.Builder
 	}
 	blocks := map[int]*acc{}
+	var stopReason string
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -225,6 +227,10 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 			case "input_json_delta":
 				b.buf.WriteString(ev.Delta.PartialJSON)
 			}
+		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason != "" {
+				stopReason = ev.Delta.StopReason
+			}
 		case "error":
 			if ev.Error != nil {
 				return nil, fmt.Errorf("claude error: %s", ev.Error.Message)
@@ -238,7 +244,7 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 	}
 
 	// Assemble in block-index order.
-	out := &Response{}
+	out := &Response{Truncated: stopReason == "max_tokens"}
 	for i := 0; i < len(blocks); i++ {
 		b := blocks[i]
 		if b == nil {

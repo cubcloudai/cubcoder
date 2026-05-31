@@ -6,6 +6,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -104,6 +105,25 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			return err
 		}
 
+		// A turn cut off at the output token limit has incomplete tool-call
+		// arguments (unterminated JSON). Recording them would both run tools on
+		// garbage and poison the history: the gateway re-parses the broken
+		// arguments on the next request and rejects the whole conversation with
+		// a 400. Drop the broken calls, keep only the safe text, and nudge the
+		// model to retry with a smaller step.
+		if (resp.Truncated || hasIncompleteToolCall(resp.ToolCalls)) && len(resp.ToolCalls) > 0 {
+			if printed && a.OnText != nil {
+				a.OnText("\n")
+			}
+			a.messages = append(a.messages,
+				provider.Message{Role: "assistant", Content: resp.Content},
+				provider.Message{Role: "user", Content: truncationNudge})
+			if a.OnText != nil {
+				a.OnText("[output truncated before the tool call finished — nothing was written; retrying with a smaller step]\n")
+			}
+			continue
+		}
+
 		// Record the assistant turn (text + any tool calls).
 		a.messages = append(a.messages, provider.Message{
 			Role:      "assistant",
@@ -130,6 +150,24 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 	}
 	return fmt.Errorf("stopped after %d iterations without finishing", a.MaxIters)
+}
+
+const truncationNudge = "Your previous response was cut off at the output token limit before the tool call finished, so the arguments were incomplete and nothing was run. Do not repeat that call verbatim. For large files, write them in smaller pieces (an initial write_file followed by edit_file appends), or split the work into smaller steps, then continue."
+
+// hasIncompleteToolCall reports whether any tool call carries arguments that
+// are not valid, complete JSON — the signature of a turn truncated mid-call.
+// Empty arguments are valid (no-parameter tools), so they're skipped.
+func hasIncompleteToolCall(calls []provider.ToolCall) bool {
+	for _, tc := range calls {
+		args := strings.TrimSpace(tc.Args)
+		if args == "" {
+			continue
+		}
+		if !json.Valid([]byte(args)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) dispatch(tc provider.ToolCall) string {

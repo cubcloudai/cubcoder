@@ -33,6 +33,11 @@ type ToolSchema struct {
 type Response struct {
 	Content   string
 	ToolCalls []ToolCall
+	// Truncated is set when the model stopped because it hit the output token
+	// limit (OpenAI finish_reason "length" / Anthropic stop_reason "max_tokens").
+	// A turn cut off mid-tool-call has incomplete JSON arguments, so the agent
+	// must not record or execute them.
+	Truncated bool
 }
 
 // StreamFunc receives assistant text as it streams. May be nil.
