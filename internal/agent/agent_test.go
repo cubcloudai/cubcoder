@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -15,11 +17,23 @@ type stubProvider struct {
 	responses []*provider.Response
 	calls     int
 	lastSent  []provider.Message
+	window    int    // ContextWindow; 0 disables compaction
+	summary   string // returned for the summarization call, if non-empty
 }
 
-func (s *stubProvider) Name() string { return "stub" }
+func (s *stubProvider) Name() string       { return "stub" }
+func (s *stubProvider) ContextWindow() int { return s.window }
 
 func (s *stubProvider) Chat(_ context.Context, messages []provider.Message, _ []provider.ToolSchema, _ provider.StreamFunc) (*provider.Response, error) {
+	// The summarization call is the one with the summary system prompt; answer
+	// it from the configured summary (or fail, to exercise the skip path) so the
+	// loop script isn't consumed by it.
+	if len(messages) > 0 && messages[0].Content == summarySystemPrompt {
+		if s.summary == "" {
+			return nil, errors.New("summarize failed")
+		}
+		return &provider.Response{Content: s.summary}, nil
+	}
 	s.lastSent = messages
 	r := s.responses[s.calls]
 	s.calls++
@@ -81,5 +95,117 @@ func TestIncompleteArgsCaughtWithoutTruncatedFlag(t *testing.T) {
 	}
 	if hasIncompleteToolCall([]provider.ToolCall{{Name: "read_file", Args: `{"path":"x.go"}`}}) {
 		t.Fatal("complete JSON args must be treated as valid")
+	}
+}
+
+// ---- compaction ----
+
+func TestSplitRounds(t *testing.T) {
+	msgs := []provider.Message{
+		{Role: "user", Content: "u1"},
+		{Role: "assistant", Content: "a1", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: "{}"}}},
+		{Role: "tool", Content: "r1", ToolCallID: "c1"},
+		{Role: "assistant", Content: "a1b"},
+		{Role: "user", Content: "u2"},
+		{Role: "assistant", Content: "a2"},
+	}
+	rounds := splitRounds(msgs)
+	if len(rounds) != 2 {
+		t.Fatalf("got %d rounds, want 2", len(rounds))
+	}
+	if rounds[0][0].Content != "u1" || rounds[1][0].Content != "u2" {
+		t.Fatal("each round must start at a user message")
+	}
+	if len(rounds[0]) != 4 {
+		t.Fatalf("first round should hold 4 messages, got %d", len(rounds[0]))
+	}
+}
+
+// sixRounds builds system + 6 rounds (user -> assistant+tool_call -> tool
+// result), each moderately sized so the last 3 fit the retain budget.
+func sixRounds() []provider.Message {
+	msgs := []provider.Message{{Role: "system", Content: SystemPrompt}}
+	for r := 0; r < 6; r++ {
+		id := fmt.Sprintf("call_%d", r)
+		pad := strings.Repeat("x", 200)
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: fmt.Sprintf("round %d question %s", r, pad)},
+			provider.Message{Role: "assistant", Content: "working " + pad, ToolCalls: []provider.ToolCall{{ID: id, Name: "read_file", Args: `{"path":"x"}`}}},
+			provider.Message{Role: "tool", Content: "result " + pad, ToolCallID: id, Name: "read_file"},
+		)
+	}
+	return msgs
+}
+
+func TestCompactSummarizesOldRoundsKeepsRecent(t *testing.T) {
+	a := New(&stubProvider{window: 4000, summary: "SUMMARY-TEXT"}, tools.New())
+	a.messages = sixRounds()
+
+	a.compact(context.Background(), 4000)
+
+	if a.messages[0].Role != "system" || a.messages[0].Content != SystemPrompt {
+		t.Fatal("system prompt must be preserved verbatim at index 0")
+	}
+	if a.messages[1].Role != "user" || !strings.Contains(a.messages[1].Content, "SUMMARY-TEXT") {
+		t.Fatalf("summary must splice into the first retained user turn; got %q", a.messages[1].Content)
+	}
+	for _, r := range []int{3, 4, 5} { // recent rounds retained
+		if !containsMsg(a.messages, fmt.Sprintf("round %d question", r)) {
+			t.Fatalf("recent round %d should be retained", r)
+		}
+	}
+	for _, r := range []int{0, 1, 2} { // old rounds summarized away
+		if containsMsg(a.messages, fmt.Sprintf("round %d question", r)) {
+			t.Fatalf("old round %d should have been summarized away", r)
+		}
+	}
+	assertToolPairing(t, a.messages)
+}
+
+func TestCompactSkipsWhenSummarizeFails(t *testing.T) {
+	a := New(&stubProvider{window: 4000, summary: ""}, tools.New()) // summarize returns error
+	a.messages = sixRounds()
+	before := len(a.messages)
+
+	a.compact(context.Background(), 4000)
+
+	if len(a.messages) != before {
+		t.Fatalf("history must be untouched on summarize failure: %d -> %d", before, len(a.messages))
+	}
+}
+
+func TestMaybeCompactNoopBelowThreshold(t *testing.T) {
+	a := New(&stubProvider{window: 1_000_000}, tools.New()) // huge window, tiny convo
+	a.messages = []provider.Message{{Role: "system", Content: SystemPrompt}, {Role: "user", Content: "hi"}}
+	before := len(a.messages)
+
+	a.maybeCompact(context.Background(), nil)
+
+	if len(a.messages) != before {
+		t.Fatal("must not compact when well below the threshold")
+	}
+}
+
+func containsMsg(msgs []provider.Message, sub string) bool {
+	for _, m := range msgs {
+		if strings.Contains(m.Content, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// assertToolPairing fails if any tool result lacks a preceding tool_call with a
+// matching id — the invariant both wire formats require.
+func assertToolPairing(t *testing.T, msgs []provider.Message) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			seen[tc.ID] = true
+		}
+		if m.Role == "tool" && m.ToolCallID != "" && !seen[m.ToolCallID] {
+			t.Fatalf("orphaned tool result %q with no preceding tool_call", m.ToolCallID)
+		}
 	}
 }

@@ -36,6 +36,8 @@ func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 
 func (o *OpenAI) Name() string { return "litellm:" + o.Model }
 
+func (o *OpenAI) ContextWindow() int { return o.ContextLimit }
+
 // ---- wire types (OpenAI chat completions) ----
 
 type oaiToolCall struct {

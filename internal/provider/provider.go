@@ -105,4 +105,7 @@ type Provider interface {
 	Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error)
 	// Name identifies the backend (for logs / status).
 	Name() string
+	// ContextWindow is the model's total token budget (input + output), used to
+	// decide when to compact history. 0 means unknown.
+	ContextWindow() int
 }

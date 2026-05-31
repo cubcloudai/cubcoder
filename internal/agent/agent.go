@@ -79,6 +79,10 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 	schemas := a.Tools.Schemas()
 
 	for i := 0; i < a.MaxIters; i++ {
+		// Keep the conversation inside the model's window: when input grows past
+		// the threshold, summarize the oldest rounds and drop their raw text.
+		a.maybeCompact(ctx, schemas)
+
 		// Wrap the text stream: drop leading whitespace so turns don't open
 		// with blank lines, and track whether any real text was shown so we
 		// only emit a trailing newline (and skip it on tool-only turns).
@@ -168,6 +172,133 @@ func hasIncompleteToolCall(calls []provider.ToolCall) bool {
 		}
 	}
 	return false
+}
+
+// ---- compaction ----
+//
+// When the conversation outgrows the model's window, replace the oldest rounds
+// with a model-written summary and keep recent rounds verbatim. A "round" is a
+// user message and everything it triggers (assistant turns + tool results) up
+// to the next user message. Cutting only on round boundaries keeps every
+// tool-call / tool-result pair intact, which both wire formats require.
+const (
+	compactThreshold = 0.75 // compact once estimated input exceeds this fraction of the window
+	retainRounds     = 3    // most recent rounds kept verbatim...
+	retainFraction   = 0.30 // ...but no more than this fraction of the window
+)
+
+const summarySystemPrompt = `You are compacting a coding session so the assistant can continue without the full transcript. Write a dense summary that preserves: the task and its current state, what has been done, what remains, key file contents and decisions, and any errors. List the paths of every file that was read or modified so they can be re-read if needed. Output only the summary, with no preamble.`
+
+func (a *Agent) maybeCompact(ctx context.Context, schemas []provider.ToolSchema) {
+	limit := a.Provider.ContextWindow()
+	if limit <= 0 {
+		return // unknown window: nothing to budget against
+	}
+	if provider.EstimateInputTokens(a.messages, schemas) <= int(compactThreshold*float64(limit)) {
+		return
+	}
+	a.spin("compacting")
+	a.compact(ctx, limit)
+	a.spinStop()
+}
+
+func (a *Agent) compact(ctx context.Context, limit int) {
+	if len(a.messages) == 0 || a.messages[0].Role != "system" {
+		return
+	}
+	system := a.messages[0]
+	rounds := splitRounds(a.messages[1:])
+	if len(rounds) <= 1 {
+		return // only the current round exists; nothing old enough to drop
+	}
+
+	// Retain the trailing rounds: always at least the most recent one, then back
+	// to retainRounds, but only while they fit the retain budget.
+	retainBudget := int(retainFraction * float64(limit))
+	keep, used := 0, 0
+	for i := len(rounds) - 1; i >= 0 && keep < retainRounds; i-- {
+		cost := provider.EstimateInputTokens(rounds[i], nil)
+		if keep >= 1 && used+cost > retainBudget {
+			break
+		}
+		used += cost
+		keep++
+	}
+	if keep >= len(rounds) {
+		return // everything fits the retain set; nothing to summarize
+	}
+	older := rounds[:len(rounds)-keep]
+	retained := flatten(rounds[len(rounds)-keep:])
+
+	summary, err := a.summarize(ctx, older)
+	if err != nil || strings.TrimSpace(summary) == "" {
+		return // never corrupt history on a failed summarize; the cap is the backstop
+	}
+
+	// Prepend the summary into the first retained user turn. This avoids a
+	// standalone message (which would break Anthropic's role-alternation rules)
+	// and leaves the system prompt byte-identical so its prompt cache survives.
+	head := "Summary of earlier work in this session:\n" + summary + "\n\n---\n\n"
+	if len(retained) > 0 && retained[0].Role == "user" {
+		retained[0].Content = head + retained[0].Content
+		a.messages = append([]provider.Message{system}, retained...)
+		return
+	}
+	// Defensive: round-based cutting should always leave a user turn first.
+	rebuilt := append([]provider.Message{system}, provider.Message{Role: "user", Content: head})
+	a.messages = append(rebuilt, retained...)
+}
+
+// summarize asks the model to compress the dropped rounds to plain text. No
+// tools are advertised, so the response can't trip the truncated-tool-call path.
+func (a *Agent) summarize(ctx context.Context, older [][]provider.Message) (string, error) {
+	var b strings.Builder
+	for _, r := range older {
+		for _, m := range r {
+			b.WriteString(m.Role)
+			b.WriteString(": ")
+			b.WriteString(m.Content)
+			for _, tc := range m.ToolCalls {
+				fmt.Fprintf(&b, "\n[called %s %s]", tc.Name, tc.Args)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	resp, err := a.Provider.Chat(ctx, []provider.Message{
+		{Role: "system", Content: summarySystemPrompt},
+		{Role: "user", Content: b.String()},
+	}, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	return resp.Content, nil
+}
+
+// splitRounds groups messages into rounds, each starting with a user message.
+// Any leading non-user messages (which shouldn't occur after the system prompt)
+// form their own initial group.
+func splitRounds(msgs []provider.Message) [][]provider.Message {
+	var rounds [][]provider.Message
+	var cur []provider.Message
+	for _, m := range msgs {
+		if m.Role == "user" && len(cur) > 0 {
+			rounds = append(rounds, cur)
+			cur = nil
+		}
+		cur = append(cur, m)
+	}
+	if len(cur) > 0 {
+		rounds = append(rounds, cur)
+	}
+	return rounds
+}
+
+func flatten(rounds [][]provider.Message) []provider.Message {
+	var out []provider.Message
+	for _, r := range rounds {
+		out = append(out, r...)
+	}
+	return out
 }
 
 func (a *Agent) dispatch(tc provider.ToolCall) string {

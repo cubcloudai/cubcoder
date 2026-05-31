@@ -39,6 +39,8 @@ func NewAnthropic(baseURL, apiKey, model string) *Anthropic {
 
 func (a *Anthropic) Name() string { return "claude:" + a.Model }
 
+func (a *Anthropic) ContextWindow() int { return a.ContextLimit }
+
 // ---- wire types ----
 
 type antCache struct {
