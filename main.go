@@ -112,10 +112,18 @@ func main() {
 			return true
 		}
 		fmt.Print(preview(name, args))
-		fmt.Printf("%sallow %s? [y/N] %s", green, name, reset)
+		fmt.Printf("%sallow %s? [y/N, a=always] %s", green, name, reset)
 		line, _ := stdin.ReadString('\n')
-		s := strings.ToLower(strings.TrimSpace(line))
-		return s == "y" || s == "yes"
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "a", "always":
+			cfg.AutoApprove = true // stop asking for the rest of the session
+			fmt.Println(dim + "(auto-approve on — /auto off to re-enable prompts)" + reset)
+			return true
+		case "y", "yes":
+			return true
+		default:
+			return false
+		}
 	}
 
 	fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
@@ -153,8 +161,19 @@ func main() {
 			ag.Provider = provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, cfg.Model)
 			fmt.Println(dim + "switched model → " + cfg.Model + reset)
 			continue
+		case line == "/auto":
+			fmt.Println(dim + "auto-approve: " + onoff(cfg.AutoApprove) + reset)
+			continue
+		case line == "/auto on":
+			cfg.AutoApprove = true
+			fmt.Println(dim + "auto-approve ON — no confirmation prompts" + reset)
+			continue
+		case line == "/auto off":
+			cfg.AutoApprove = false
+			fmt.Println(dim + "auto-approve OFF — will confirm writes and commands" + reset)
+			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset        clear the conversation\n  /model [name] show or switch model\n  /help         this help\n  exit          quit" + reset)
+			fmt.Println(dim + "  /reset        clear the conversation\n  /model [name] show or switch model\n  /auto [on|off] toggle confirmation prompts\n  /help         this help\n  exit          quit" + reset)
 			continue
 		}
 		run(ag, line)
@@ -210,6 +229,13 @@ func isTerminal(f *os.File) bool {
 		return false
 	}
 	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func onoff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }
 
 func oneLine(s string) string { return strings.ReplaceAll(s, "\n", " ") }

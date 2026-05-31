@@ -32,6 +32,18 @@ cubcoder -yes "..."                                    # auto-approve writes/com
 
 Flags `-url`, `-key`, `-model` override the env vars.
 
+### REPL commands
+
+| Command          | Effect                                              |
+|------------------|-----------------------------------------------------|
+| `/reset`         | clear the conversation                              |
+| `/model [name]`  | show or switch the model mid-session                |
+| `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
+| `/help`, `exit`  | help / quit                                         |
+
+At any confirmation prompt: `y` allow once, `N` deny (default), `a` allow and
+stop asking for the rest of the session (same as `/auto on`).
+
 ## Tools
 
 `read_file`, `list_dir`, `search_code` (ripgrep), `write_file`, `edit_file`
