@@ -1,3 +1,4 @@
 /cubcoder
 *.exe
-/dist/
+/dist/*
+!/dist/cubcoder-linux-amd64
