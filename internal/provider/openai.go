@@ -28,8 +28,8 @@ func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 		BaseURL:      strings.TrimRight(baseURL, "/"),
 		APIKey:       apiKey,
 		Model:        model,
-		MaxTokens:    32768,  // override LiteLLM's 4096 fallback so writes aren't truncated mid-call
-		ContextLimit: 262144, // local Qwen native context; shrinks MaxTokens as the convo fills
+		MaxTokens:    8192,  // output ceiling; leaves room for input/history and CapOutputTokens shrinks it further as the convo fills
+		ContextLimit: 131072, // total window the LiteLLM gateway serves (vLLM --max-model-len); override with -context-limit if the gateway is reconfigured
 		HTTP:         &http.Client{Timeout: 300 * time.Second},
 	}
 }
