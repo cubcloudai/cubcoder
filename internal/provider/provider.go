@@ -5,8 +5,16 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"syscall"
+	"time"
 )
 
 // Message is a provider-agnostic chat message.
@@ -95,6 +103,74 @@ func CapOutputTokens(configured, contextLimit, inputTokens int) (max int, ok boo
 		return max, false
 	}
 	return max, true
+}
+
+// Retry tuning for postWithRetry. Connection-level failures and gateway 5xxs
+// are retried with a short backoff; everything else returns immediately.
+const (
+	retryAttempts = 3 // total tries, not extra retries
+	retryBaseWait = 250 * time.Millisecond
+)
+
+// retryableErr reports whether a request failed for a transient transport
+// reason worth replaying: most commonly a stale keep-alive socket (the LiteLLM
+// gateway's uvicorn closes idle connections after ~5s, so any pooled connection
+// goes dead while a tool call runs and the next POST reads EOF). Go's transport
+// won't replay POSTs on its own, so we do it here — safe because the failure
+// happens before any response bytes reach the caller.
+func retryableErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	// url.Error wraps transport errors in ways errors.Is can miss (e.g. a bare
+	// "EOF" string from http2); fall back to a message check.
+	msg := err.Error()
+	return strings.Contains(msg, "EOF") || strings.Contains(msg, "connection reset")
+}
+
+// postWithRetry POSTs body to url, replaying on transient transport errors and
+// gateway 502/503/504s. The body is a byte slice so every attempt rebuilds the
+// request from scratch. On success the caller owns resp.Body.
+func postWithRetry(ctx context.Context, client *http.Client, url string, body []byte, header http.Header) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < retryAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(retryBaseWait << (attempt - 1)):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range header {
+			req.Header[k] = v
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if retryableErr(err) {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			lastErr = fmt.Errorf("gateway returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			continue
+		}
+		return resp, nil
+	}
+	return nil, fmt.Errorf("after %d attempts: %w", retryAttempts, lastErr)
 }
 
 // Provider is a model backend.

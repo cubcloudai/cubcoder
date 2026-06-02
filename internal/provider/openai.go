@@ -2,7 +2,6 @@ package provider
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -133,18 +132,14 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	header := http.Header{}
+	header.Set("Content-Type", "application/json")
 	if o.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+o.APIKey)
+		header.Set("Authorization", "Bearer "+o.APIKey)
 	}
+	header.Set("Accept", "text/event-stream")
 
-	httpReq.Header.Set("Accept", "text/event-stream")
-
-	resp, err := o.HTTP.Do(httpReq)
+	resp, err := postWithRetry(ctx, o.HTTP, o.BaseURL+"/chat/completions", body, header)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -150,15 +149,12 @@ func (a *Anthropic) Chat(ctx context.Context, messages []Message, tools []ToolSc
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.BaseURL+"/v1/messages", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", a.APIKey)
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	header := http.Header{}
+	header.Set("Content-Type", "application/json")
+	header.Set("x-api-key", a.APIKey)
+	header.Set("anthropic-version", "2023-06-01")
 
-	resp, err := a.HTTP.Do(httpReq)
+	resp, err := postWithRetry(ctx, a.HTTP, a.BaseURL+"/v1/messages", body, header)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
