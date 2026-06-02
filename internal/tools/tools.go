@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"cubcoder/internal/provider"
@@ -354,10 +355,20 @@ func editFile(root string) *Tool {
 
 // ---- run_command ----
 
+// Timeout tuning, as vars so tests can shrink them. commandWaitDelay bounds how
+// long Wait blocks on output pipes still held by children after sh exits or the
+// group is killed — without it a spawned server inherits the pipe and
+// CombinedOutput blocks until that server dies (observed as a multi-hour
+// "running" hang on `node server.js`-style commands).
+var (
+	commandTimeout   = 120 * time.Second
+	commandWaitDelay = 5 * time.Second
+)
+
 func runCommand(root string) *Tool {
 	return &Tool{
 		Name:        "run_command",
-		Description: "Run a shell command in the working directory (sh -c). 120s timeout.",
+		Description: "Run a shell command in the working directory (sh -c). 120s timeout; on timeout the whole process group is killed. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
 		Mutating:    true,
 		Parameters:  obj(map[string]any{"command": str("shell command line")}, "command"),
 		Run: func(args string) (string, error) {
@@ -367,10 +378,18 @@ func runCommand(root string) *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.Command)
 			cmd.Dir = root // run in this agent's directory (its worktree)
+			// Run the command in its own process group and kill the whole group
+			// on timeout. The default cancel kills only sh, leaving its children
+			// (a test runner, a server) alive and holding the output pipes.
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error {
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			cmd.WaitDelay = commandWaitDelay
 			out, err := cmd.CombinedOutput()
 			code := 0
 			if cmd.ProcessState != nil {
@@ -378,7 +397,7 @@ func runCommand(root string) *Tool {
 			}
 			res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(string(out), "\n"))
 			if ctx.Err() == context.DeadlineExceeded {
-				res += "\n(command timed out after 120s)"
+				res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; for servers, start them in the background with output redirected to a file)", commandTimeout)
 			}
 			_ = err
 			return res, nil
