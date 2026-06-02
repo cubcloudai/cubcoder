@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"cubcoder/internal/provider"
 	"cubcoder/internal/tools"
@@ -184,14 +185,16 @@ func hasIncompleteToolCall(calls []provider.ToolCall) bool {
 
 // ---- compaction ----
 //
-// When the conversation outgrows the model's window, replace the oldest rounds
-// with a model-written summary and keep recent rounds verbatim. A "round" is a
-// user message and everything it triggers (assistant turns + tool results) up
-// to the next user message. Cutting only on round boundaries keeps every
-// tool-call / tool-result pair intact, which both wire formats require.
+// When the conversation outgrows the model's window, replace the oldest units
+// with a model-written summary and keep recent units verbatim. A "unit" is a
+// user message, or an assistant turn plus the tool results answering it.
+// Cutting on unit boundaries keeps every tool-call / tool-result pair intact,
+// which both wire formats require — and, unlike cutting on user-message
+// boundaries, it can compact inside a single long agentic task, where one user
+// request drives dozens of tool iterations with no user message to cut on.
 const (
 	compactThreshold = 0.75 // compact once estimated input exceeds this fraction of the window
-	retainRounds     = 3    // most recent rounds kept verbatim...
+	retainUnits      = 6    // most recent units kept verbatim...
 	retainFraction   = 0.30 // ...but no more than this fraction of the window
 )
 
@@ -215,28 +218,28 @@ func (a *Agent) compact(ctx context.Context, limit int) {
 		return
 	}
 	system := a.messages[0]
-	rounds := splitRounds(a.messages[1:])
-	if len(rounds) <= 1 {
-		return // only the current round exists; nothing old enough to drop
+	units := splitUnits(a.messages[1:])
+	if len(units) <= 1 {
+		return // only the current unit exists; nothing old enough to drop
 	}
 
-	// Retain the trailing rounds: always at least the most recent one, then back
-	// to retainRounds, but only while they fit the retain budget.
+	// Retain the trailing units: always at least the most recent one, then back
+	// to retainUnits, but only while they fit the retain budget.
 	retainBudget := int(retainFraction * float64(limit))
 	keep, used := 0, 0
-	for i := len(rounds) - 1; i >= 0 && keep < retainRounds; i-- {
-		cost := provider.EstimateInputTokens(rounds[i], nil)
+	for i := len(units) - 1; i >= 0 && keep < retainUnits; i-- {
+		cost := provider.EstimateInputTokens(units[i], nil)
 		if keep >= 1 && used+cost > retainBudget {
 			break
 		}
 		used += cost
 		keep++
 	}
-	if keep >= len(rounds) {
+	if keep >= len(units) {
 		return // everything fits the retain set; nothing to summarize
 	}
-	older := rounds[:len(rounds)-keep]
-	retained := flatten(rounds[len(rounds)-keep:])
+	older := units[:len(units)-keep]
+	retained := flatten(units[len(units)-keep:])
 
 	summary, err := a.summarize(ctx, older)
 	if err != nil || strings.TrimSpace(summary) == "" {
@@ -252,12 +255,20 @@ func (a *Agent) compact(ctx context.Context, limit int) {
 		a.messages = append([]provider.Message{system}, retained...)
 		return
 	}
-	// Defensive: round-based cutting should always leave a user turn first.
-	rebuilt := append([]provider.Message{system}, provider.Message{Role: "user", Content: head})
+	// Mid-task cut: the retained set starts at an assistant unit (the original
+	// user request was summarized away). Carry the summary in a synthetic user
+	// message before it — user → assistant(tool_calls) → tool results is valid
+	// in both wire formats.
+	rebuilt := append([]provider.Message{system},
+		provider.Message{Role: "user", Content: head + "(The session continues mid-task below; keep going.)"})
 	a.messages = append(rebuilt, retained...)
 }
 
-// summarize asks the model to compress the dropped rounds to plain text. No
+// summarizeReserve is window room left for the summary system prompt, chat
+// template overhead, and the summary output when sizing the summarize request.
+const summarizeReserve = 16384
+
+// summarize asks the model to compress the dropped units to plain text. No
 // tools are advertised, so the response can't trip the truncated-tool-call path.
 func (a *Agent) summarize(ctx context.Context, older [][]provider.Message) (string, error) {
 	var b strings.Builder
@@ -272,9 +283,19 @@ func (a *Agent) summarize(ctx context.Context, older [][]provider.Message) (stri
 			b.WriteByte('\n')
 		}
 	}
+	// Bound the summarize request itself: a transcript already past the window
+	// would fail the very request meant to rescue it. 3 bytes/token matches the
+	// provider package's conservative estimate.
+	transcript := b.String()
+	if limit := a.Provider.ContextWindow(); limit > 0 {
+		if maxChars := (limit - summarizeReserve) * 3; maxChars > 0 && len(transcript) > maxChars {
+			transcript = cutMiddle(transcript, maxChars, maxChars/2,
+				"\n... [%d bytes of transcript omitted to fit the summarize request] ...\n")
+		}
+	}
 	resp, err := a.Provider.Chat(ctx, []provider.Message{
 		{Role: "system", Content: summarySystemPrompt},
-		{Role: "user", Content: b.String()},
+		{Role: "user", Content: transcript},
 	}, nil, nil)
 	if err != nil {
 		return "", err
@@ -282,23 +303,24 @@ func (a *Agent) summarize(ctx context.Context, older [][]provider.Message) (stri
 	return resp.Content, nil
 }
 
-// splitRounds groups messages into rounds, each starting with a user message.
-// Any leading non-user messages (which shouldn't occur after the system prompt)
-// form their own initial group.
-func splitRounds(msgs []provider.Message) [][]provider.Message {
-	var rounds [][]provider.Message
+// splitUnits groups messages into compaction units: a user message stands
+// alone, and an assistant turn plus the tool results answering it stay
+// together. Tool messages attach to the preceding assistant unit, so cutting
+// between units never orphans a tool result.
+func splitUnits(msgs []provider.Message) [][]provider.Message {
+	var units [][]provider.Message
 	var cur []provider.Message
 	for _, m := range msgs {
-		if m.Role == "user" && len(cur) > 0 {
-			rounds = append(rounds, cur)
+		if (m.Role == "user" || m.Role == "assistant") && len(cur) > 0 {
+			units = append(units, cur)
 			cur = nil
 		}
 		cur = append(cur, m)
 	}
 	if len(cur) > 0 {
-		rounds = append(rounds, cur)
+		units = append(units, cur)
 	}
-	return rounds
+	return units
 }
 
 func flatten(rounds [][]provider.Message) []provider.Message {
@@ -307,6 +329,42 @@ func flatten(rounds [][]provider.Message) []provider.Message {
 		out = append(out, r...)
 	}
 	return out
+}
+
+// ---- tool-result capping ----
+//
+// One unbounded tool result (a recursive git rm listing, a huge build log) can
+// leap the conversation from under the compaction threshold straight past the
+// model's window in a single step, where compaction can no longer save it. Cap
+// every result at the dispatch chokepoint — this also covers tools registered
+// from outside the tools package, like the orchestrator's. The tail is kept
+// because command output puts errors and summaries at the end.
+const (
+	toolResultCapChars  = 24000 // ≈8k tokens by the provider's estimate
+	toolResultTailChars = 8000
+)
+
+func capToolResult(s string) string {
+	return cutMiddle(s, toolResultCapChars, toolResultTailChars,
+		"\n... [tool output truncated: %d bytes omitted; rerun with a narrower command or path if the middle matters] ...\n")
+}
+
+// cutMiddle shrinks s to roughly max bytes by removing the middle, keeping the
+// final tailLen bytes. Cuts land on UTF-8 rune boundaries. noteFmt receives the
+// omitted byte count.
+func cutMiddle(s string, max, tailLen int, noteFmt string) string {
+	if len(s) <= max || max <= tailLen {
+		return s
+	}
+	headEnd := max - tailLen
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(s) - tailLen
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return s[:headEnd] + fmt.Sprintf(noteFmt, tailStart-headEnd) + s[tailStart:]
 }
 
 func (a *Agent) dispatch(tc provider.ToolCall) string {
@@ -326,6 +384,7 @@ func (a *Agent) dispatch(tc provider.ToolCall) string {
 	if err != nil {
 		out = "Error: " + err.Error()
 	}
+	out = capToolResult(out) // what the model sees is what the display shows
 	if a.OnToolResult != nil {
 		a.OnToolResult(tc.Name, out)
 	}

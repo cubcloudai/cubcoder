@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"cubcoder/internal/provider"
 	"cubcoder/internal/tools"
@@ -100,7 +101,7 @@ func TestIncompleteArgsCaughtWithoutTruncatedFlag(t *testing.T) {
 
 // ---- compaction ----
 
-func TestSplitRounds(t *testing.T) {
+func TestSplitUnits(t *testing.T) {
 	msgs := []provider.Message{
 		{Role: "user", Content: "u1"},
 		{Role: "assistant", Content: "a1", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: "{}"}}},
@@ -109,15 +110,15 @@ func TestSplitRounds(t *testing.T) {
 		{Role: "user", Content: "u2"},
 		{Role: "assistant", Content: "a2"},
 	}
-	rounds := splitRounds(msgs)
-	if len(rounds) != 2 {
-		t.Fatalf("got %d rounds, want 2", len(rounds))
+	units := splitUnits(msgs)
+	if len(units) != 5 {
+		t.Fatalf("got %d units, want 5", len(units))
 	}
-	if rounds[0][0].Content != "u1" || rounds[1][0].Content != "u2" {
-		t.Fatal("each round must start at a user message")
+	if units[0][0].Content != "u1" || units[3][0].Content != "u2" {
+		t.Fatal("user messages must each form their own unit")
 	}
-	if len(rounds[0]) != 4 {
-		t.Fatalf("first round should hold 4 messages, got %d", len(rounds[0]))
+	if len(units[1]) != 2 || units[1][1].Role != "tool" {
+		t.Fatal("a tool result must stay in its assistant's unit")
 	}
 }
 
@@ -183,6 +184,67 @@ func TestMaybeCompactNoopBelowThreshold(t *testing.T) {
 
 	if len(a.messages) != before {
 		t.Fatal("must not compact when well below the threshold")
+	}
+}
+
+// A single agentic task — one user request driving many tool iterations with
+// no further user messages — must still compact. This is the session-killer the
+// round-based cutter could not handle: with one round, it gave up and the
+// window filled until the pre-flight check refused to send.
+func TestCompactInsideSingleUserTurn(t *testing.T) {
+	a := New(&stubProvider{window: 4000, summary: "SUMMARY-TEXT"}, tools.New())
+	msgs := []provider.Message{
+		{Role: "system", Content: SystemPrompt},
+		{Role: "user", Content: "build the todo app"},
+	}
+	pad := strings.Repeat("x", 400)
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("call_%d", i)
+		msgs = append(msgs,
+			provider.Message{Role: "assistant", Content: fmt.Sprintf("step %d %s", i, pad), ToolCalls: []provider.ToolCall{{ID: id, Name: "run_command", Args: `{"command":"ls"}`}}},
+			provider.Message{Role: "tool", Content: fmt.Sprintf("result %d %s", i, pad), ToolCallID: id, Name: "run_command"},
+		)
+	}
+	a.messages = msgs
+
+	a.compact(context.Background(), 4000)
+
+	if len(a.messages) >= len(msgs) {
+		t.Fatalf("mid-task history must shrink: %d -> %d messages", len(msgs), len(a.messages))
+	}
+	if a.messages[0].Role != "system" || a.messages[0].Content != SystemPrompt {
+		t.Fatal("system prompt must be preserved verbatim at index 0")
+	}
+	if a.messages[1].Role != "user" || !strings.Contains(a.messages[1].Content, "SUMMARY-TEXT") {
+		t.Fatalf("summary must ride in a user message at index 1; got role=%s", a.messages[1].Role)
+	}
+	if !containsMsg(a.messages, "step 9") {
+		t.Fatal("the most recent step must be retained verbatim")
+	}
+	if containsMsg(a.messages, "step 0 ") {
+		t.Fatal("the oldest step should have been summarized away")
+	}
+	assertToolPairing(t, a.messages)
+}
+
+func TestCapToolResult(t *testing.T) {
+	if got := capToolResult("short output"); got != "short output" {
+		t.Fatalf("small results must pass through untouched, got %q", got)
+	}
+	huge := strings.Repeat("rm 'backend/node_modules/some/package/file.js'\n", 5000) // ~235KB
+	capped := capToolResult(huge)
+	if len(capped) > toolResultCapChars+200 { // marker text overhead
+		t.Fatalf("capped result is %d bytes, want ≈%d", len(capped), toolResultCapChars)
+	}
+	if !strings.Contains(capped, "truncated") {
+		t.Fatal("capped result must carry the truncation marker")
+	}
+	if !strings.HasSuffix(capped, "rm 'backend/node_modules/some/package/file.js'\n") {
+		t.Fatal("the tail of the output must be preserved")
+	}
+	// Multi-byte content must not be split mid-rune.
+	if capped := capToolResult(strings.Repeat("日本語テキスト", 10000)); !utf8.ValidString(capped) {
+		t.Fatal("capping must respect UTF-8 rune boundaries")
 	}
 }
 
