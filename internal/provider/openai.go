@@ -28,7 +28,7 @@ func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 		APIKey:       apiKey,
 		Model:        model,
 		MaxTokens:    8192,  // output ceiling; leaves room for input/history and CapOutputTokens shrinks it further as the convo fills
-		ContextLimit: 131072, // total window the LiteLLM gateway serves (vLLM --max-model-len); override with -context-limit if the gateway is reconfigured
+		ContextLimit: 262144, // total window the LiteLLM gateway serves (vLLM --max-model-len); override with -context-limit if the gateway is reconfigured
 		HTTP:         &http.Client{Timeout: 300 * time.Second},
 	}
 }
