@@ -1,0 +1,123 @@
+package orchestrator_test
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"cubcoder/internal/agent"
+	"cubcoder/internal/orchestrator"
+	"cubcoder/internal/provider"
+	"cubcoder/internal/tools"
+)
+
+// fakeProvider drives a worker through one write_file tool call, then a final
+// answer. Each worker gets its own instance (state isn't shared).
+type fakeProvider struct{ calls int }
+
+func (f *fakeProvider) Name() string        { return "fake" }
+func (f *fakeProvider) ContextWindow() int  { return 100000 }
+func (f *fakeProvider) Chat(_ context.Context, _ []provider.Message, _ []provider.ToolSchema, onText provider.StreamFunc) (*provider.Response, error) {
+	f.calls++
+	if f.calls == 1 {
+		return &provider.Response{ToolCalls: []provider.ToolCall{{
+			ID:   "1",
+			Name: "write_file",
+			Args: `{"path":"out.txt","content":"worker was here"}`,
+		}}}, nil
+	}
+	if onText != nil {
+		onText("built it")
+	}
+	return &provider.Response{Content: "built it"}, nil
+}
+
+func gitInit(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "t@t.test"},
+		{"config", "user.name", "t"},
+		{"config", "commit.gpgsign", "false"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "seed"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	return dir
+}
+
+func TestDelegateWaitCommit(t *testing.T) {
+	repo := gitInit(t)
+	make := func(worktree string) (*agent.Agent, error) {
+		return agent.New(&fakeProvider{}, tools.NewIn(worktree)), nil
+	}
+	c := orchestrator.New(repo, make)
+
+	w, err := c.Delegate("tester", "write a file")
+	if err != nil {
+		t.Fatalf("Delegate: %v", err)
+	}
+	if w.Branch != "cubcoder/tester" {
+		t.Errorf("branch = %q", w.Branch)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	snaps := c.Wait(ctx, nil)
+	if len(snaps) != 1 {
+		t.Fatalf("got %d snapshots", len(snaps))
+	}
+	s := snaps[0]
+	if s.Status != orchestrator.StatusDone {
+		t.Fatalf("status = %s (err: %s)", s.Status, s.ErrMsg)
+	}
+	if s.Summary != "built it" {
+		t.Errorf("summary = %q", s.Summary)
+	}
+
+	// The worker wrote its file inside its own worktree, not the main repo.
+	if _, err := os.Stat(filepath.Join(s.Worktree, "out.txt")); err != nil {
+		t.Errorf("worker output missing from worktree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "out.txt")); !os.IsNotExist(err) {
+		t.Errorf("worker output leaked into main repo")
+	}
+
+	// commitWork captured the change on the worker's branch.
+	cmd := exec.Command("git", "log", "--oneline", s.Branch)
+	cmd.Dir = repo
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git log %s: %v: %s", s.Branch, err, out)
+	}
+	if want := "cubcoder(tester)"; !strings.Contains(string(out), want) {
+		t.Errorf("branch %s missing worker commit; log:\n%s", s.Branch, out)
+	}
+
+	// Cleanup removes the worktree and branch.
+	c.Cleanup()
+	if _, err := os.Stat(s.Worktree); !os.IsNotExist(err) {
+		t.Errorf("worktree not removed: %v", err)
+	}
+}

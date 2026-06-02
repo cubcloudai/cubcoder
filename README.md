@@ -9,8 +9,9 @@ with no Python runtime, container, or registry. The agent loop and tools run
 
 Local model only (LiteLLM). Working: model-driven tool loop, local file
 read/search/write/edit, shell command execution, permission prompts, one-shot
-and interactive modes. Claude provider, streaming output, and richer UX are
-next.
+and interactive modes, history compaction, and a multi-agent orchestrator that
+runs several coders in parallel (see below). Claude provider, streaming output,
+and richer UX are next.
 
 ## Build
 
@@ -39,16 +40,49 @@ Flags `-url`, `-key`, `-model` override the env vars.
 | `/reset`         | clear the conversation                              |
 | `/model [name]`  | show or switch the model mid-session                |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
+| `/agents`        | list worker agents and their status                 |
+| `/agent <id>`    | show one worker's full log                          |
+| `/stop <id>`     | stop a running worker                               |
+| `/agents clean`  | remove all worker worktrees and branches            |
 | `/help`, `exit`  | help / quit                                         |
 
 At any confirmation prompt: `y` allow once, `N` deny (default), `a` allow and
 stop asking for the rest of the session (same as `/auto on`).
 
+## Parallel agents (orchestrator)
+
+The agent you talk to is a **lead** that can split a goal into independent
+subtasks and run them at the same time. It delegates each subtask to a
+background **worker** agent. Each worker runs in its own **git worktree** on its
+own branch (`cubcoder/<name>`), so two coders never touch the same files. When a
+worker finishes, its changes are committed to its branch; the lead reviews the
+branches and merges the good work back.
+
+Requires the project to be a git repository with at least one commit.
+
+```bash
+cubcoder -yes "build a static frontend in web/ and a SQLite schema in db/"
+```
+
+The lead drives this through four lead-only tools: `delegate_task(name, task)`
+starts a worker, `wait_for_agents(ids?)` blocks for results, `check_agents()`
+polls status, and `read_agent_log(id)` dumps a worker's log. Workers run silent
+to the terminal (their output goes to per-agent logs); watch them with
+`/agents` and `/agent <id>` between turns.
+
+Worktrees live in a temp dir outside the repo and are **not** deleted on exit,
+so work survives on its branch. Run `/agents clean` to remove them. Background
+workers auto-approve their own file writes and commands since they cannot prompt
+interactively; the worktree is their sandbox.
+
 ## Tools
 
-`read_file`, `list_dir`, `search_code` (ripgrep), `write_file`, `edit_file`
-(unique search/replace), `run_command` (sh -c, 120s). Writes and commands
-prompt for confirmation unless `-yes`.
+`read_file`, `list_dir`, `search_code` (ripgrep), `git_diff` (read-only),
+`write_file`, `edit_file` (unique search/replace), `run_command` (sh -c, 120s).
+Writes and commands prompt for confirmation unless `-yes`. The lead also gets
+the orchestration tools above. Every tool resolves paths against, and runs in,
+its own agent's working directory, which is what keeps parallel workers
+isolated.
 
 ## Layout
 
@@ -56,6 +90,7 @@ prompt for confirmation unless `-yes`.
 |----------------------------|-------------------------------------------|
 | `main.go`                  | CLI, REPL, permission prompts, output     |
 | `internal/agent`           | the model-driven tool loop                |
+| `internal/orchestrator`    | lead/worker coordination, git worktrees   |
 | `internal/provider`        | model backends (OpenAI-compatible; Claude next) |
 | `internal/tools`           | local coding tools                        |
 | `internal/config`          | flag/env config resolution                |
@@ -67,3 +102,6 @@ prompt for confirmation unless `-yes`.
 - Provider is an interface (`internal/provider`); the Anthropic/Claude client
   drops in behind it as a fallback or preference without touching the loop.
 - No external Go dependencies — stdlib only — for a clean static build.
+- Parallelism reuses the same agent loop: a worker is just another agent with
+  its tools rooted at a git worktree. The core loop is unchanged; isolation
+  comes from the working directory, not from special-casing concurrency.

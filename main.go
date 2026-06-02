@@ -15,6 +15,7 @@ import (
 
 	"cubcoder/internal/agent"
 	"cubcoder/internal/config"
+	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 	"cubcoder/internal/tools"
 )
@@ -100,7 +101,31 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 		os.Exit(1)
 	}
-	ag := agent.New(p, tools.New())
+	if cfg.APIKey == "" && !strings.HasPrefix(strings.ToLower(cfg.Model), "claude") {
+		fmt.Fprintln(os.Stderr, dim+"warning: no LiteLLM key set (use -key or CUBCODER_API_KEY)"+reset)
+	}
+
+	// Orchestrator: the lead agent (this process) can delegate subtasks to
+	// background worker agents, each in its own git worktree. A worker is a
+	// plain agent rooted at its worktree, auto-approving (it can't prompt), with
+	// its own provider; the coordinator attaches logging hooks.
+	cwd, _ := os.Getwd()
+	makeWorker := func(worktree string) (*agent.Agent, error) {
+		wp, err := buildProvider(cfg, cfg.Model)
+		if err != nil {
+			return nil, err
+		}
+		w := agent.New(wp, tools.NewIn(worktree))
+		w.Confirm = func(string, string) bool { return true }
+		return w, nil
+	}
+	coord := orchestrator.New(cwd, makeWorker)
+
+	leadTools := tools.New()
+	for _, t := range orchestrator.Tools(coord) {
+		leadTools.Register(t)
+	}
+	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt)
 	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
 	stdin := bufio.NewReader(os.Stdin)
 
@@ -135,6 +160,7 @@ func main() {
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
 		run(ag, strings.Join(args, " "))
+		reportExit(coord)
 		return
 	}
 
@@ -145,6 +171,7 @@ func main() {
 		line, err := stdin.ReadString('\n')
 		if err != nil { // EOF
 			fmt.Println()
+			reportExit(coord)
 			return
 		}
 		line = strings.TrimSpace(line)
@@ -152,6 +179,7 @@ func main() {
 		case line == "":
 			continue
 		case line == "exit" || line == "quit":
+			reportExit(coord)
 			return
 		case line == "/reset":
 			ag.Reset()
@@ -182,8 +210,35 @@ func main() {
 			cfg.AutoApprove = false
 			fmt.Println(dim + "auto-approve OFF — will confirm writes and commands" + reset)
 			continue
+		case line == "/agents":
+			printAgents(coord)
+			continue
+		case line == "/agents clean":
+			for _, m := range coord.Cleanup() {
+				fmt.Println(dim + "  " + m + reset)
+			}
+			continue
+		case strings.HasPrefix(line, "/agent "):
+			id := strings.TrimSpace(strings.TrimPrefix(line, "/agent "))
+			if log, ok := coord.Log(id); ok {
+				if s, ok := coord.Get(id); ok {
+					fmt.Printf("%s%s %q — %s (%s)%s\n", cyan, s.ID, s.Name, s.Status, s.Branch, reset)
+				}
+				fmt.Println(strings.TrimRight(log, "\n"))
+			} else {
+				fmt.Printf("%sno agent %q (try /agents)%s\n", red, id, reset)
+			}
+			continue
+		case strings.HasPrefix(line, "/stop "):
+			id := strings.TrimSpace(strings.TrimPrefix(line, "/stop "))
+			if err := coord.Stop(id); err != nil {
+				fmt.Printf("%s%v%s\n", red, err, reset)
+			} else {
+				fmt.Println(dim + "stopping " + id + "…" + reset)
+			}
+			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset        clear the conversation\n  /model [name] show or switch model\n  /auto [on|off] toggle confirmation prompts\n  /help         this help\n  exit          quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /model [name]  show or switch model\n  /auto [on|off] toggle confirmation prompts\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)
@@ -207,9 +262,6 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 		}
 		return c, nil
 	}
-	if cfg.APIKey == "" {
-		fmt.Fprintln(os.Stderr, dim+"warning: no LiteLLM key set (use -key or CUBCODER_API_KEY)"+reset)
-	}
 	o := provider.NewOpenAI(cfg.BaseURL, cfg.APIKey, model)
 	if cfg.MaxTokens > 0 {
 		o.MaxTokens = cfg.MaxTokens
@@ -218,6 +270,46 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 		o.ContextLimit = cfg.ContextLimit
 	}
 	return o, nil
+}
+
+// printAgents renders the worker roster for /agents.
+func printAgents(c *orchestrator.Coordinator) {
+	snaps := c.List()
+	if len(snaps) == 0 {
+		fmt.Println(dim + "no worker agents — the lead spawns them with delegate_task" + reset)
+		return
+	}
+	for _, s := range snaps {
+		color := dim
+		switch s.Status {
+		case orchestrator.StatusRunning:
+			color = cyan
+		case orchestrator.StatusDone:
+			color = green
+		case orchestrator.StatusFailed:
+			color = red
+		case orchestrator.StatusStopped:
+			color = yellow
+		}
+		fmt.Printf("%s%-4s %-12s %-8s%s %s%s%s", color, s.ID, s.Name, string(s.Status), reset, dim, s.Elapsed, reset)
+		if s.LastLine != "" {
+			fmt.Printf(" %s%s%s", dim, truncate(oneLine(s.LastLine), 60), reset)
+		}
+		fmt.Println()
+	}
+}
+
+// reportExit notes any worktrees left on disk so the user can review or clean.
+func reportExit(c *orchestrator.Coordinator) {
+	snaps := c.List()
+	if len(snaps) == 0 {
+		return
+	}
+	fmt.Println(dim + "worker worktrees still on disk (work preserved on their branches):" + reset)
+	for _, s := range snaps {
+		fmt.Printf("%s  %s  ·  branch %s  ·  %s%s\n", dim, s.Worktree, s.Branch, string(s.Status), reset)
+	}
+	fmt.Println(dim + "remove them with /agents clean, or keep them to merge by hand." + reset)
 }
 
 func run(ag *agent.Agent, input string) {

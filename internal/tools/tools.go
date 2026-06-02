@@ -32,15 +32,24 @@ type Registry struct {
 	order []string
 }
 
-func New() *Registry {
+// New builds a registry whose tools operate on the process working directory
+// (the original behavior). Equivalent to NewIn("").
+func New() *Registry { return NewIn("") }
+
+// NewIn builds a registry whose tools resolve relative paths against root and
+// run commands with root as their working directory. An empty root means the
+// process working directory — file ops use paths as given and commands inherit
+// the process CWD. This lets several agents share one process while each works
+// in its own directory (e.g. a git worktree).
+func NewIn(root string) *Registry {
 	r := &Registry{tools: map[string]*Tool{}}
-	r.register(readFile())
-	r.register(listDir())
-	r.register(searchCode())
-	r.register(gitDiff())
-	r.register(writeFile())
-	r.register(editFile())
-	r.register(runCommand())
+	r.register(readFile(root))
+	r.register(listDir(root))
+	r.register(searchCode(root))
+	r.register(gitDiff(root))
+	r.register(writeFile(root))
+	r.register(editFile(root))
+	r.register(runCommand(root))
 	return r
 }
 
@@ -48,6 +57,10 @@ func (r *Registry) register(t *Tool) {
 	r.tools[t.Name] = t
 	r.order = append(r.order, t.Name)
 }
+
+// Register adds a tool to the registry. Used to attach tools built outside this
+// package (e.g. the orchestrator's delegation tools) to an agent's registry.
+func (r *Registry) Register(t *Tool) { r.register(t) }
 
 func (r *Registry) Get(name string) (*Tool, bool) { t, ok := r.tools[name]; return t, ok }
 
@@ -80,9 +93,20 @@ func parse(args string, dst any) error {
 	return json.Unmarshal([]byte(args), dst)
 }
 
+// resolve maps a tool path argument to a real filesystem path. Absolute paths
+// pass through unchanged; relative paths are joined onto root. An empty root
+// leaves the path as-is (process-CWD behavior). This is what keeps each agent's
+// file access inside its own working directory.
+func resolve(root, path string) string {
+	if root == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(root, path)
+}
+
 // ---- read_file ----
 
-func readFile() *Tool {
+func readFile(root string) *Tool {
 	return &Tool{
 		Name:        "read_file",
 		Description: "Read a text file from the working directory and return it with line numbers.",
@@ -100,7 +124,7 @@ func readFile() *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			data, err := os.ReadFile(a.Path)
+			data, err := os.ReadFile(resolve(root, a.Path))
 			if err != nil {
 				return "", err
 			}
@@ -131,7 +155,7 @@ func readFile() *Tool {
 
 // ---- list_dir ----
 
-func listDir() *Tool {
+func listDir(root string) *Tool {
 	return &Tool{
 		Name:        "list_dir",
 		Description: "List directory contents. Directories are suffixed with /.",
@@ -146,7 +170,7 @@ func listDir() *Tool {
 			if a.Path == "" {
 				a.Path = "."
 			}
-			entries, err := os.ReadDir(a.Path)
+			entries, err := os.ReadDir(resolve(root, a.Path))
 			if err != nil {
 				return "", err
 			}
@@ -169,7 +193,7 @@ func listDir() *Tool {
 
 // ---- search_code (ripgrep) ----
 
-func searchCode() *Tool {
+func searchCode(root string) *Tool {
 	return &Tool{
 		Name:        "search_code",
 		Description: "Search the working directory with ripgrep. Returns path:line:text matches.",
@@ -191,6 +215,7 @@ func searchCode() *Tool {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "rg", "--no-heading", "--line-number", "--color=never", "--max-count=50", "--", a.Pattern, a.Path)
+			cmd.Dir = root // relative paths (and ".") resolve inside this agent's directory
 			out, err := cmd.CombinedOutput()
 			if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 1 {
 				return "(no matches)", nil
@@ -205,7 +230,7 @@ func searchCode() *Tool {
 
 // ---- git_diff (read-only) ----
 
-func gitDiff() *Tool {
+func gitDiff(root string) *Tool {
 	return &Tool{
 		Name:        "git_diff",
 		Description: "Show the git diff in the working directory. Read-only.",
@@ -235,7 +260,9 @@ func gitDiff() *Tool {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			out, err := exec.CommandContext(ctx, "git", cmdArgs...).CombinedOutput()
+			cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+			cmd.Dir = root // diff this agent's working directory (its worktree)
+			out, err := cmd.CombinedOutput()
 			if err != nil && len(out) == 0 {
 				return "", fmt.Errorf("git diff failed: %v", err)
 			}
@@ -253,7 +280,7 @@ func gitDiff() *Tool {
 
 // ---- write_file ----
 
-func writeFile() *Tool {
+func writeFile(root string) *Tool {
 	return &Tool{
 		Name:        "write_file",
 		Description: "Create or overwrite a file. Creates parent directories as needed.",
@@ -270,10 +297,11 @@ func writeFile() *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			if dir := filepath.Dir(a.Path); dir != "" {
+			path := resolve(root, a.Path)
+			if dir := filepath.Dir(path); dir != "" {
 				_ = os.MkdirAll(dir, 0o755)
 			}
-			if err := os.WriteFile(a.Path, []byte(a.Content), 0o644); err != nil {
+			if err := os.WriteFile(path, []byte(a.Content), 0o644); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), a.Path), nil
@@ -283,7 +311,7 @@ func writeFile() *Tool {
 
 // ---- edit_file (unique search/replace) ----
 
-func editFile() *Tool {
+func editFile(root string) *Tool {
 	return &Tool{
 		Name:        "edit_file",
 		Description: "Replace an exact, unique snippet in a file. 'search' must match exactly once.",
@@ -302,7 +330,8 @@ func editFile() *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			data, err := os.ReadFile(a.Path)
+			path := resolve(root, a.Path)
+			data, err := os.ReadFile(path)
 			if err != nil {
 				return "", err
 			}
@@ -315,7 +344,7 @@ func editFile() *Tool {
 				return "", fmt.Errorf("search text matches %d places in %s; add context to make it unique", n, a.Path)
 			}
 			updated := strings.Replace(content, a.Search, a.Replace, 1)
-			if err := os.WriteFile(a.Path, []byte(updated), 0o644); err != nil {
+			if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("edited %s", a.Path), nil
@@ -325,7 +354,7 @@ func editFile() *Tool {
 
 // ---- run_command ----
 
-func runCommand() *Tool {
+func runCommand(root string) *Tool {
 	return &Tool{
 		Name:        "run_command",
 		Description: "Run a shell command in the working directory (sh -c). 120s timeout.",
@@ -341,6 +370,7 @@ func runCommand() *Tool {
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.Command)
+			cmd.Dir = root // run in this agent's directory (its worktree)
 			out, err := cmd.CombinedOutput()
 			code := 0
 			if cmd.ProcessState != nil {

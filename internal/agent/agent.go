@@ -39,7 +39,8 @@ type Agent struct {
 	// Spinner shows progress while waiting on the model or a running tool.
 	Spinner Spinner
 
-	messages []provider.Message
+	systemPrompt string
+	messages     []provider.Message
 }
 
 // Spinner is an in-place progress indicator. Implementations live in the UI.
@@ -60,17 +61,24 @@ func (a *Agent) spinStop() {
 }
 
 func New(p provider.Provider, t *tools.Registry) *Agent {
+	return NewWithSystem(p, t, SystemPrompt)
+}
+
+// NewWithSystem is New with a caller-supplied system prompt. The lead
+// (orchestrator) and a worker run the same loop with different instructions.
+func NewWithSystem(p provider.Provider, t *tools.Registry, system string) *Agent {
 	return &Agent{
-		Provider: p,
-		Tools:    t,
-		MaxIters: 30,
-		messages: []provider.Message{{Role: "system", Content: SystemPrompt}},
+		Provider:     p,
+		Tools:        t,
+		MaxIters:     30,
+		systemPrompt: system,
+		messages:     []provider.Message{{Role: "system", Content: system}},
 	}
 }
 
 // Reset clears the conversation back to a fresh system prompt.
 func (a *Agent) Reset() {
-	a.messages = []provider.Message{{Role: "system", Content: SystemPrompt}}
+	a.messages = []provider.Message{{Role: "system", Content: a.systemPrompt}}
 }
 
 // Run sends one user turn and drives the tool loop to a final answer.
