@@ -31,7 +31,9 @@ cubcoder                                               # interactive REPL
 cubcoder -yes "..."                                    # auto-approve writes/commands
 ```
 
-Flags `-url`, `-key`, `-model` override the env vars.
+Flags `-url`, `-key`, `-model` override the env vars. `-max-iters`
+(`CUBCODER_MAX_ITERS`, default 150) caps the tool-loop iterations per request;
+raise it for long orchestration-plus-fixup tasks that hit the cap mid-run.
 
 ### REPL commands
 

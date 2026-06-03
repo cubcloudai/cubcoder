@@ -16,6 +16,7 @@ type Config struct {
 	Model        string
 	MaxTokens    int  // output token cap per turn
 	ContextLimit int  // total context window; 0 = use the backend's own default
+	MaxIters     int  // max tool-loop iterations per request
 	AutoApprove  bool // skip permission prompts for writes/commands
 
 	// Claude (Anthropic) backend — used when the model name starts with "claude".
@@ -32,6 +33,12 @@ const (
 	// with output guidance in the 32k–81k range; 32k keeps writes from
 	// truncating while leaving the bulk of the window for input.
 	DefaultMaxTokens = 32768
+	// DefaultMaxIters bounds the tool loop per request. A single request can fan
+	// out a lot — an orchestration turn spends iterations on delegate/wait calls
+	// and then on hands-on edits — and a local model takes more, smaller steps
+	// than a frontier one, so the cap is generous. It exists only as a
+	// runaway-loop backstop, not a normal stopping point.
+	DefaultMaxIters = 150
 )
 
 type fileConfig struct {
@@ -40,6 +47,7 @@ type fileConfig struct {
 	Model            string `json:"model"`
 	MaxTokens        int    `json:"max_tokens"`
 	ContextLimit     int    `json:"context_limit"`
+	MaxIters         int    `json:"max_iters"`
 	AnthropicKey     string `json:"anthropic_api_key"`
 	AnthropicBaseURL string `json:"anthropic_base_url"`
 }
@@ -63,7 +71,7 @@ func loadFile() fileConfig {
 }
 
 // Load resolves config: explicit args > CUBCODER_* env > config file > defaults.
-func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit int, autoApprove bool) Config {
+func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, maxIters int, autoApprove bool) Config {
 	fc := loadFile()
 	return Config{
 		BaseURL:          firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), fc.BaseURL, DefaultBaseURL),
@@ -71,6 +79,7 @@ func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit i
 		Model:            firstNonEmpty(model, os.Getenv("CUBCODER_MODEL"), fc.Model, DefaultModel),
 		MaxTokens:        firstPositive(maxTokens, atoi(os.Getenv("CUBCODER_MAX_TOKENS")), fc.MaxTokens, DefaultMaxTokens),
 		ContextLimit:     firstPositive(contextLimit, atoi(os.Getenv("CUBCODER_CONTEXT_LIMIT")), fc.ContextLimit), // 0 ⇒ backend default
+		MaxIters:         firstPositive(maxIters, atoi(os.Getenv("CUBCODER_MAX_ITERS")), fc.MaxIters, DefaultMaxIters),
 		AutoApprove:      autoApprove,
 		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), fc.AnthropicKey),
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),

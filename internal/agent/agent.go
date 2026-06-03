@@ -174,7 +174,7 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			})
 		}
 	}
-	return fmt.Errorf("stopped after %d iterations without finishing", a.MaxIters)
+	return fmt.Errorf("stopped after %d tool iterations without finishing; changes made so far are kept — send another message to continue, or raise the cap with -max-iters / CUBCODER_MAX_ITERS", a.MaxIters)
 }
 
 const truncationNudge = "Your previous response was cut off at the output token limit before the tool call finished, so the arguments were incomplete and nothing was run. Do not repeat that call verbatim. For large files, write them in smaller pieces (an initial write_file followed by edit_file appends), or split the work into smaller steps, then continue."

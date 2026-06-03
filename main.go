@@ -86,6 +86,7 @@ func main() {
 		anthKey     = flag.String("anthropic-key", "", "Anthropic API key (env CUBCODER_ANTHROPIC_KEY)")
 		maxTokens   = flag.Int("max-tokens", 0, "output token cap per turn (env CUBCODER_MAX_TOKENS; default 32768)")
 		ctxLimit    = flag.Int("context-limit", 0, "total context window; caps output to fit (env CUBCODER_CONTEXT_LIMIT; default per backend)")
+		maxIters    = flag.Int("max-iters", 0, "max tool-loop iterations per request (env CUBCODER_MAX_ITERS; default 150)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -96,7 +97,7 @@ func main() {
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *yes)
+	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *yes)
 
 	p, err := buildProvider(cfg, cfg.Model)
 	if err != nil {
@@ -118,6 +119,9 @@ func main() {
 			return nil, err
 		}
 		w := agent.New(wp, tools.NewIn(worktree))
+		if cfg.MaxIters > 0 {
+			w.MaxIters = cfg.MaxIters
+		}
 		w.Confirm = func(string, string) bool { return true }
 		return w, nil
 	}
@@ -129,6 +133,9 @@ func main() {
 		leadTools.Register(t)
 	}
 	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt)
+	if cfg.MaxIters > 0 {
+		ag.MaxIters = cfg.MaxIters
+	}
 	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
 	stdin := bufio.NewReader(os.Stdin)
 
