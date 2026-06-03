@@ -36,7 +36,9 @@ dist/$(BINARY)-darwin-amd64: $(GOFILES)
 dist: dist/$(BINARY)-linux-amd64
 
 ## release: cross-build all targets and write checksums clients can verify
-release: cross
+release:
+	rm -f dist/$(BINARY)-*
+	$(MAKE) cross
 	cd dist && $(SHA256) $(BINARY)-* > SHA256SUMS.txt
 	@echo "built $(VERSION):"
 	@cat dist/SHA256SUMS.txt
