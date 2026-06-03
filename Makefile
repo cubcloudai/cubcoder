@@ -4,7 +4,9 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 GOBUILD := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 GOFILES := $(shell find . -name '*.go')
 
-.PHONY: build vet test cross dist install clean
+SHA256 := $(shell command -v sha256sum >/dev/null 2>&1 && echo "sha256sum" || echo "shasum -a 256")
+
+.PHONY: build vet test cross dist release install clean
 
 ## build: compile for the host platform
 build:
@@ -32,6 +34,12 @@ dist/$(BINARY)-darwin-amd64: $(GOFILES)
 
 ## dist: the binary client VMs run (linux/amd64)
 dist: dist/$(BINARY)-linux-amd64
+
+## release: cross-build all targets and write checksums clients can verify
+release: cross
+	cd dist && $(SHA256) $(BINARY)-* > SHA256SUMS.txt
+	@echo "built $(VERSION):"
+	@cat dist/SHA256SUMS.txt
 
 ## install: build and install to /usr/local/bin (needs sudo)
 install: build
