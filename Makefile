@@ -1,5 +1,8 @@
 BINARY  := cubcoder
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# release builds drop --dirty: the dist binaries are tracked, so rebuilding
+# them dirties the tree, which would otherwise taint the embedded version.
+RELVERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 GOBUILD := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 GOFILES := $(shell find . -name '*.go')
@@ -38,7 +41,7 @@ dist: dist/$(BINARY)-linux-amd64
 ## release: cross-build all targets and write checksums clients can verify
 release:
 	rm -f dist/$(BINARY)-*
-	$(MAKE) cross
+	$(MAKE) cross VERSION=$(RELVERSION)
 	cd dist && $(SHA256) $(BINARY)-* > SHA256SUMS.txt
 	@echo "built $(VERSION):"
 	@cat dist/SHA256SUMS.txt
