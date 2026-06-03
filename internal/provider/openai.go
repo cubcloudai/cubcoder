@@ -37,6 +37,46 @@ func (o *OpenAI) Name() string { return "litellm:" + o.Model }
 
 func (o *OpenAI) ContextWindow() int { return o.ContextLimit }
 
+// Ping checks the gateway is reachable and the configured model is registered,
+// via GET /models. It is lenient about the response shape (a reachable gateway
+// that answers in an unexpected format is not treated as a failure) — the goal
+// is to catch the two common, confusing cases: the gateway is down, or the
+// model name is wrong. Honors ctx for a short preflight timeout.
+func (o *OpenAI) Ping(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.BaseURL+"/models", nil)
+	if err != nil {
+		return err
+	}
+	if o.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+o.APIKey)
+	}
+	resp, err := o.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("gateway %s is unreachable (%v); check the gateway is up and -url is correct", o.BaseURL, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("gateway %s returned %d for /models: %s", o.BaseURL, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil || len(list.Data) == 0 {
+		return nil // reachable but unexpected shape / empty list — let the real call speak
+	}
+	ids := make([]string, 0, len(list.Data))
+	for _, m := range list.Data {
+		if m.ID == o.Model {
+			return nil
+		}
+		ids = append(ids, m.ID)
+	}
+	return fmt.Errorf("model %q is not registered on the gateway; available: %s", o.Model, strings.Join(ids, ", "))
+}
+
 // ---- wire types (OpenAI chat completions) ----
 
 type oaiToolCall struct {

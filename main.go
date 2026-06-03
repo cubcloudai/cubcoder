@@ -10,6 +10,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -120,6 +122,7 @@ func main() {
 		return w, nil
 	}
 	coord := orchestrator.New(cwd, makeWorker)
+	coord.OnProgress = (&liveStatus{enabled: isTerminal(os.Stdout)}).render
 
 	leadTools := tools.New()
 	for _, t := range orchestrator.Tools(coord) {
@@ -156,6 +159,7 @@ func main() {
 	}
 
 	fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
+	preflight(p)
 
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
@@ -166,6 +170,7 @@ func main() {
 
 	// Interactive REPL.
 	fmt.Println(dim + "interactive — type a request; /reset to clear, /help, Ctrl-D to exit" + reset)
+	hot := false // tracks whether we've already warned about a near-full context
 	for {
 		fmt.Print(cyan + "› " + reset)
 		line, err := stdin.ReadString('\n')
@@ -237,11 +242,15 @@ func main() {
 				fmt.Println(dim + "stopping " + id + "…" + reset)
 			}
 			continue
+		case line == "/status":
+			printStatus(ag, cfg, coord)
+			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /model [name]  show or switch model\n  /auto [on|off] toggle confirmation prompts\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /auto [on|off] toggle confirmation prompts\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)
+		hot = warnHeadroom(ag, hot)
 	}
 }
 
@@ -272,6 +281,98 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 	return o, nil
 }
 
+// preflight runs cheap startup checks and prints actionable warnings to stderr
+// without blocking the session: ripgrep missing (search_code will fail), and —
+// for backends that support it — an unreachable gateway or an unregistered
+// model. Warnings only; the user may still have a working setup the checks
+// can't see (e.g. a gateway that rejects /models but serves chat).
+func preflight(p provider.Provider) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		fmt.Fprintln(os.Stderr, yellow+"warning: ripgrep (rg) not on PATH — the search_code tool will fail until it is installed"+reset)
+	}
+	pinger, ok := p.(provider.Pinger)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := pinger.Ping(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "%swarning: %v%s\n", yellow, err, reset)
+	}
+}
+
+// printStatus shows the model, context usage and headroom, history size, the
+// auto-approve state, and a one-line worker summary.
+func printStatus(ag *agent.Agent, cfg config.Config, c *orchestrator.Coordinator) {
+	used, window := ag.ContextUsage()
+	fmt.Printf("%smodel    %s%s\n", dim, ag.Provider.Name(), reset)
+	if window > 0 {
+		fmt.Printf("%scontext  ~%s / %s tokens (%d%%), %s headroom%s\n",
+			dim, commas(used), commas(window), used*100/window, commas(window-used), reset)
+	} else {
+		fmt.Printf("%scontext  ~%s tokens (window unknown)%s\n", dim, commas(used), reset)
+	}
+	fmt.Printf("%shistory  %d messages%s\n", dim, ag.MessageCount(), reset)
+	fmt.Printf("%sauto     %s%s\n", dim, onoff(cfg.AutoApprove), reset)
+	snaps := c.List()
+	if len(snaps) == 0 {
+		fmt.Printf("%sworkers  none%s\n", dim, reset)
+		return
+	}
+	n := map[orchestrator.Status]int{}
+	for _, s := range snaps {
+		n[s.Status]++
+	}
+	fmt.Printf("%sworkers  %d running, %d done, %d failed, %d stopped%s\n", dim,
+		n[orchestrator.StatusRunning], n[orchestrator.StatusDone], n[orchestrator.StatusFailed], n[orchestrator.StatusStopped], reset)
+}
+
+// Context-headroom warning thresholds. Compaction triggers at 0.75, so a turn
+// that ends above warnHot is one compaction couldn't shrink below it (typically
+// a single oversized unit) — exactly when the user should know. Edge-triggered
+// with hysteresis at warnCool so it warns once per crossing, not every turn.
+const (
+	warnHot  = 0.85
+	warnCool = 0.70
+)
+
+// warnHeadroom prints a one-line warning the first time the conversation crosses
+// warnHot. prev is the previous "hot" state; the updated state is returned so
+// the REPL can thread it across turns.
+func warnHeadroom(ag *agent.Agent, prev bool) bool {
+	used, window := ag.ContextUsage()
+	if window <= 0 {
+		return false
+	}
+	frac := float64(used) / float64(window)
+	switch {
+	case frac >= warnHot && !prev:
+		fmt.Fprintf(os.Stderr, "%scontext ~%d%% full (%s/%s tokens) — /reset to clear or narrow the task; older history will be compacted automatically%s\n",
+			yellow, int(frac*100), commas(used), commas(window), reset)
+		return true
+	case frac < warnCool:
+		return false
+	}
+	return prev
+}
+
+// commas formats a non-negative count with thousands separators: 262144 →
+// "262,144".
+func commas(n int) string {
+	s := strconv.Itoa(n)
+	pre := len(s) % 3
+	if pre == 0 {
+		pre = 3
+	}
+	var b strings.Builder
+	b.WriteString(s[:pre])
+	for i := pre; i < len(s); i += 3 {
+		b.WriteByte(',')
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
 // printAgents renders the worker roster for /agents.
 func printAgents(c *orchestrator.Coordinator) {
 	snaps := c.List()
@@ -280,23 +381,60 @@ func printAgents(c *orchestrator.Coordinator) {
 		return
 	}
 	for _, s := range snaps {
-		color := dim
-		switch s.Status {
-		case orchestrator.StatusRunning:
-			color = cyan
-		case orchestrator.StatusDone:
-			color = green
-		case orchestrator.StatusFailed:
-			color = red
-		case orchestrator.StatusStopped:
-			color = yellow
-		}
-		fmt.Printf("%s%-4s %-12s %-8s%s %s%s%s", color, s.ID, s.Name, string(s.Status), reset, dim, s.Elapsed, reset)
+		fmt.Printf("%s%-4s %-12s %-8s%s %s%s%s", statusColor(s.Status), s.ID, s.Name, string(s.Status), reset, dim, s.Elapsed, reset)
 		if s.LastLine != "" {
 			fmt.Printf(" %s%s%s", dim, truncate(oneLine(s.LastLine), 60), reset)
 		}
 		fmt.Println()
 	}
+}
+
+// statusColor maps a worker status to its display color.
+func statusColor(s orchestrator.Status) string {
+	switch s {
+	case orchestrator.StatusRunning:
+		return cyan
+	case orchestrator.StatusDone:
+		return green
+	case orchestrator.StatusFailed:
+		return red
+	case orchestrator.StatusStopped:
+		return yellow
+	default:
+		return dim
+	}
+}
+
+// liveStatus repaints the worker roster in place while the lead blocks in
+// wait_for_agents, so the user watches progress instead of a frozen spinner.
+// Its render method is the coordinator's OnProgress callback; the coordinator
+// calls it from a single goroutine and joins that goroutine before the wait
+// returns, so render owns the terminal for the duration with no interleaving.
+type liveStatus struct {
+	enabled bool
+	lines   int // rows drawn last paint, so the next paint can step back over them
+}
+
+func (l *liveStatus) render(snaps []orchestrator.Snapshot) {
+	if !l.enabled || len(snaps) == 0 {
+		return
+	}
+	if l.lines > 0 {
+		fmt.Printf("\033[%dA", l.lines) // cursor up to the top of the block
+	}
+	for _, s := range snaps {
+		fmt.Print("\033[2K") // clear the whole row before redrawing it
+		fmt.Printf("%s%-4s %-12s %-8s%s %s%s%s", statusColor(s.Status), s.ID, s.Name, string(s.Status), reset, dim, s.Elapsed, reset)
+		if s.LastLine != "" {
+			fmt.Printf(" %s%s%s", dim, truncate(oneLine(s.LastLine), 50), reset)
+		}
+		fmt.Println()
+	}
+	// A shorter roster than last time would leave stale rows below; blank them.
+	for i := len(snaps); i < l.lines; i++ {
+		fmt.Print("\033[2K\n")
+	}
+	l.lines = len(snaps)
 }
 
 // reportExit notes any worktrees left on disk so the user can review or clean.

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -158,4 +159,80 @@ func TestEstimateInputTokensGrowsWithContent(t *testing.T) {
 	if big < 8000 || big > 12000 {
 		t.Fatalf("estimate %d outside expected range for 30k bytes", big)
 	}
+}
+
+func TestOpenAIPing(t *testing.T) {
+	models := func(ids ...string) string {
+		var b strings.Builder
+		b.WriteString(`{"data":[`)
+		for i, id := range ids {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"id":%q}`, id)
+		}
+		b.WriteString("]}")
+		return b.String()
+	}
+
+	t.Run("model present", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/models" {
+				t.Errorf("path = %q, want /models", r.URL.Path)
+			}
+			io.WriteString(w, models("other", "Qwen3.6"))
+		}))
+		defer srv.Close()
+		o := NewOpenAI(srv.URL, "", "Qwen3.6")
+		if err := o.Ping(context.Background()); err != nil {
+			t.Fatalf("Ping = %v, want nil", err)
+		}
+	})
+
+	t.Run("model missing lists available", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, models("a", "b"))
+		}))
+		defer srv.Close()
+		o := NewOpenAI(srv.URL, "", "missing")
+		err := o.Ping(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "not registered") {
+			t.Fatalf("Ping = %v, want not-registered error", err)
+		}
+		if !strings.Contains(err.Error(), "a, b") {
+			t.Errorf("error should list available models: %v", err)
+		}
+	})
+
+	t.Run("non-200 surfaces status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "nope", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		o := NewOpenAI(srv.URL, "", "x")
+		if err := o.Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("Ping = %v, want 500 error", err)
+		}
+	})
+
+	t.Run("unreachable gateway", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		url := srv.URL
+		srv.Close() // nothing is listening now
+		o := NewOpenAI(url, "", "x")
+		if err := o.Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "unreachable") {
+			t.Fatalf("Ping = %v, want unreachable error", err)
+		}
+	})
+
+	t.Run("reachable but odd shape passes", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"object":"list"}`) // no data array
+		}))
+		defer srv.Close()
+		o := NewOpenAI(srv.URL, "", "x")
+		if err := o.Ping(context.Background()); err != nil {
+			t.Fatalf("Ping = %v, want nil (lenient)", err)
+		}
+	})
 }

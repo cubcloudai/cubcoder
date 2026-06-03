@@ -185,3 +185,14 @@ type Provider interface {
 	// decide when to compact history. 0 means unknown.
 	ContextWindow() int
 }
+
+// Pinger is an optional Provider capability: a cheap startup reachability and
+// model-availability check. The CLI runs it as a preflight so a down gateway or
+// an unregistered model surfaces immediately, with guidance, rather than as a
+// terse failure on the first real request. Backends that can't check cheaply
+// (or would spend tokens doing so) simply don't implement it.
+type Pinger interface {
+	// Ping returns nil when the backend is reachable and the configured model is
+	// available, or an error describing what to fix.
+	Ping(ctx context.Context) error
+}

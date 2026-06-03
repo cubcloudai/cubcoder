@@ -271,3 +271,62 @@ func assertToolPairing(t *testing.T, msgs []provider.Message) {
 		}
 	}
 }
+
+// A tool call missing a required argument must not run the tool (or prompt);
+// the model gets a specific correction it can retry from.
+func TestInvalidToolArgsReturnsCorrectionWithoutRunning(t *testing.T) {
+	ran := false
+	reg := tools.New()
+	reg.Register(&tools.Tool{
+		Name:        "needs_path",
+		Description: "test tool",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"path": map[string]any{"type": "string"}},
+			"required":   []string{"path"},
+		},
+		Run: func(string) (string, error) { ran = true; return "ok", nil },
+	})
+
+	stub := &stubProvider{responses: []*provider.Response{
+		{ToolCalls: []provider.ToolCall{{ID: "1", Name: "needs_path", Args: `{}`}}},
+		{Content: "done"},
+	}}
+	a := New(stub, reg)
+
+	var lastResult string
+	a.OnToolResult = func(_, result string) { lastResult = result }
+
+	if err := a.Run(context.Background(), "go"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ran {
+		t.Error("tool ran despite missing required argument")
+	}
+	if !strings.Contains(lastResult, "invalid arguments") || !strings.Contains(lastResult, "path") {
+		t.Errorf("correction message missing or unhelpful: %q", lastResult)
+	}
+}
+
+func TestContextUsageAndMessageCountGrow(t *testing.T) {
+	stub := &stubProvider{responses: []*provider.Response{{Content: "ok"}}, window: 100000}
+	a := New(stub, tools.New())
+
+	used0, window := a.ContextUsage()
+	if window != 100000 {
+		t.Fatalf("window = %d, want 100000", window)
+	}
+	msgs0 := a.MessageCount()
+
+	if err := a.Run(context.Background(), strings.Repeat("x ", 5000)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	used1, _ := a.ContextUsage()
+	if used1 <= used0 {
+		t.Errorf("context usage did not grow with conversation: %d -> %d", used0, used1)
+	}
+	if a.MessageCount() <= msgs0 {
+		t.Errorf("message count did not grow: %d -> %d", msgs0, a.MessageCount())
+	}
+}

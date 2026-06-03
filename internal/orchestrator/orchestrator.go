@@ -148,11 +148,21 @@ type Coordinator struct {
 	repoRoot string
 	make     WorkerFunc
 
+	// OnProgress, if set, is called with a snapshot of every worker on a fixed
+	// interval while Wait blocks, so a UI can show live progress instead of a
+	// frozen spinner. It runs on a single goroutine that Wait joins before
+	// returning, so the callback may write to stdout without racing the caller.
+	OnProgress func([]Snapshot)
+
 	mu      sync.Mutex
 	workers map[string]*Worker
 	order   []string
 	seq     int
 }
+
+// progressInterval is how often Wait repaints worker progress. A var so tests
+// can shrink it.
+var progressInterval = time.Second
 
 func New(repoRoot string, make WorkerFunc) *Coordinator {
 	return &Coordinator{repoRoot: repoRoot, make: make, workers: map[string]*Worker{}}
@@ -236,8 +246,12 @@ func (c *Coordinator) commitWork(w *Worker) {
 
 // Wait blocks until the given workers reach a terminal state (or ctx is done).
 // With no ids, it waits for every currently-running worker. Returns snapshots.
+// While it blocks, it repaints OnProgress on a ticker so the user sees each
+// worker's latest action instead of a stalled spinner.
 func (c *Coordinator) Wait(ctx context.Context, ids []string) []Snapshot {
 	ws := c.select_(ids)
+	stopProgress := c.startProgress(len(ws) > 0)
+	defer stopProgress()
 	for _, w := range ws {
 		select {
 		case <-w.done:
@@ -246,6 +260,34 @@ func (c *Coordinator) Wait(ctx context.Context, ids []string) []Snapshot {
 		}
 	}
 	return snapshots(ws)
+}
+
+// startProgress launches the OnProgress repaint loop and returns a function
+// that stops it and joins its goroutine (so no stray repaint races whatever the
+// caller prints next). When there is nothing to show — no callback or no
+// workers — it returns a no-op.
+func (c *Coordinator) startProgress(active bool) func() {
+	if c.OnProgress == nil || !active {
+		return func() {}
+	}
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(progressInterval)
+		defer t.Stop()
+		c.OnProgress(c.List()) // paint immediately, don't wait a full tick
+		for {
+			select {
+			case <-stop:
+				c.OnProgress(c.List()) // final state before handing the terminal back
+				return
+			case <-t.C:
+				c.OnProgress(c.List())
+			}
+		}
+	}()
+	return func() { close(stop); <-finished }
 }
 
 // select_ resolves ids to workers; empty ids means all running workers.

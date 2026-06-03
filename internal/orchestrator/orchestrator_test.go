@@ -121,3 +121,33 @@ func TestDelegateWaitCommit(t *testing.T) {
 		t.Errorf("worktree not removed: %v", err)
 	}
 }
+
+// TestWaitOnProgress verifies Wait paints OnProgress while it blocks and that
+// the final paint reflects the finished worker. Wait joins the progress
+// goroutine before returning, so reading the captured snapshots here is safe.
+func TestWaitOnProgress(t *testing.T) {
+	repo := gitInit(t)
+	make := func(worktree string) (*agent.Agent, error) {
+		return agent.New(&fakeProvider{}, tools.NewIn(worktree)), nil
+	}
+	c := orchestrator.New(repo, make)
+
+	var paints [][]orchestrator.Snapshot
+	c.OnProgress = func(s []orchestrator.Snapshot) { paints = append(paints, s) }
+
+	if _, err := c.Delegate("tester", "write a file"); err != nil {
+		t.Fatalf("Delegate: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c.Wait(ctx, nil)
+	defer c.Cleanup()
+
+	if len(paints) == 0 {
+		t.Fatal("OnProgress was never called during Wait")
+	}
+	last := paints[len(paints)-1]
+	if len(last) != 1 || last[0].Status != orchestrator.StatusDone {
+		t.Fatalf("final paint = %+v, want one done worker", last)
+	}
+}

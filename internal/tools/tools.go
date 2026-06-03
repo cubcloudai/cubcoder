@@ -24,7 +24,96 @@ type Tool struct {
 	Description string
 	Parameters  map[string]any
 	Mutating    bool // writes files or runs commands → needs permission
+	Quiet       bool // suppress the agent's "running …" spinner — the tool renders its own progress
 	Run         func(args string) (string, error)
+}
+
+// Validate checks raw tool-call arguments against the tool's JSON-schema
+// parameters before the tool runs: the args must parse as a JSON object and
+// carry every required property (a null value counts as missing). It returns an
+// error phrased for the model to self-correct. A weaker local model emits
+// malformed or under-specified tool calls more often than a frontier one, so
+// catching them here — with a specific hint and without running the tool or
+// prompting the user — beats a downstream failure or a run on garbage.
+func (t *Tool) Validate(args string) error {
+	args = strings.TrimSpace(args)
+	if args == "" {
+		args = "{}"
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(args), &obj); err != nil {
+		return fmt.Errorf("arguments must be a JSON object; expected %s", t.argHint())
+	}
+	var missing []string
+	for _, name := range requiredNames(t.Parameters) {
+		if v, ok := obj[name]; !ok || v == nil {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required argument(s) %s; expected %s",
+			strings.Join(quoteAll(missing), ", "), t.argHint())
+	}
+	return nil
+}
+
+// argHint summarizes a tool's parameters for a correction message, e.g.
+// "path (required), offset, limit".
+func (t *Tool) argHint() string {
+	props, _ := t.Parameters["properties"].(map[string]any)
+	if len(props) == 0 {
+		return "no arguments"
+	}
+	req := map[string]bool{}
+	for _, n := range requiredNames(t.Parameters) {
+		req[n] = true
+	}
+	// Sort for a stable hint, required fields first.
+	names := make([]string, 0, len(props))
+	for n := range props {
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if req[names[i]] != req[names[j]] {
+			return req[names[i]]
+		}
+		return names[i] < names[j]
+	})
+	parts := make([]string, len(names))
+	for i, n := range names {
+		if req[n] {
+			parts[i] = n + " (required)"
+		} else {
+			parts[i] = n
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// requiredNames reads a schema's "required" list, tolerating both the in-code
+// []string (built by obj()) and the []any a JSON-decoded schema would carry.
+func requiredNames(schema map[string]any) []string {
+	switch r := schema["required"].(type) {
+	case []string:
+		return r
+	case []any:
+		out := make([]string, 0, len(r))
+		for _, v := range r {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func quoteAll(ss []string) []string {
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = fmt.Sprintf("%q", s)
+	}
+	return out
 }
 
 // Registry holds the available tools.

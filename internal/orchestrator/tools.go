@@ -57,6 +57,7 @@ func delegateTool(c *Coordinator) *tools.Tool {
 func waitTool(c *Coordinator) *tools.Tool {
 	return &tools.Tool{
 		Name:        "wait_for_agents",
+		Quiet:       true, // renders a live worker-status block while it blocks
 		Description: "Block until the given workers finish (omit ids to wait for all running workers). Returns each worker's final status, branch, and summary. A finished worker's changes are committed to its branch for you to review with git_diff(ref=\"cubcoder/<name>\") and merge.",
 		Parameters: map[string]any{
 			"type": "object",

@@ -82,6 +82,18 @@ func (a *Agent) Reset() {
 	a.messages = []provider.Message{{Role: "system", Content: a.systemPrompt}}
 }
 
+// ContextUsage reports the estimated input-token size of the current
+// conversation (history plus advertised tool schemas, the way a turn is sent)
+// and the model's context window. window is 0 when the backend's window is
+// unknown. It uses the same estimator the loop budgets and compacts against.
+func (a *Agent) ContextUsage() (used, window int) {
+	return provider.EstimateInputTokens(a.messages, a.Tools.Schemas()), a.Provider.ContextWindow()
+}
+
+// MessageCount is the number of messages in the conversation, including the
+// system prompt.
+func (a *Agent) MessageCount() int { return len(a.messages) }
+
 // Run sends one user turn and drives the tool loop to a final answer.
 func (a *Agent) Run(ctx context.Context, userInput string) error {
 	a.messages = append(a.messages, provider.Message{Role: "user", Content: userInput})
@@ -375,12 +387,28 @@ func (a *Agent) dispatch(tc provider.ToolCall) string {
 	if !ok {
 		return fmt.Sprintf("Error: unknown tool %q", tc.Name)
 	}
+	// Validate arguments before prompting or running: a weaker local model often
+	// omits a required field. Hand it a specific correction instead of running
+	// the tool on bad input (or asking the user to approve a doomed call).
+	if err := tool.Validate(tc.Args); err != nil {
+		out := fmt.Sprintf("Error: invalid arguments for %s: %v. Re-issue the call with corrected arguments.", tc.Name, err)
+		if a.OnToolResult != nil {
+			a.OnToolResult(tc.Name, out)
+		}
+		return out
+	}
 	if tool.Mutating && a.Confirm != nil && !a.Confirm(tc.Name, tc.Args) {
 		return "Error: the user denied permission to run this tool."
 	}
-	a.spin("running " + tc.Name)
+	// Quiet tools (e.g. wait_for_agents) render their own live progress, so the
+	// spinner would fight them for the terminal line — leave it off for those.
+	if !tool.Quiet {
+		a.spin("running " + tc.Name)
+	}
 	out, err := tool.Run(tc.Args)
-	a.spinStop()
+	if !tool.Quiet {
+		a.spinStop()
+	}
 	if err != nil {
 		out = "Error: " + err.Error()
 	}
