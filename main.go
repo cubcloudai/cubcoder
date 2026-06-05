@@ -153,7 +153,7 @@ func main() {
 		fmt.Print(preview(name, args))
 		fmt.Printf("%sallow %s? [y/N, a=always] %s", green, name, reset)
 		line, _ := stdin.ReadString('\n')
-		switch strings.ToLower(strings.TrimSpace(line)) {
+		switch strings.ToLower(strings.TrimSpace(stripPasteMarkers(line))) {
 		case "a", "always":
 			cfg.AutoApprove = true // stop asking for the rest of the session
 			fmt.Println(dim + "(auto-approve on — /auto off to re-enable prompts)" + reset)
@@ -177,10 +177,16 @@ func main() {
 
 	// Interactive REPL.
 	fmt.Println(dim + "interactive — type a request; /reset to clear, /help, Ctrl-D to exit" + reset)
+	// Bracketed paste lets us read a pasted multi-line block as one submission
+	// instead of splitting it at the first newline. Only meaningful on a tty.
+	if isTerminal(os.Stdin) {
+		fmt.Print(pasteOn)
+		defer fmt.Print(pasteOff)
+	}
 	hot := false // tracks whether we've already warned about a near-full context
 	for {
 		fmt.Print(cyan + "› " + reset)
-		line, err := stdin.ReadString('\n')
+		line, err := readInput(stdin)
 		if err != nil { // EOF
 			fmt.Println()
 			reportExit(coord)
@@ -498,6 +504,54 @@ func head(s string, n int) []string {
 		lines = append(lines[:n], fmt.Sprintf("… (%d more lines)", len(lines)-n))
 	}
 	return lines
+}
+
+// Bracketed-paste control sequences. pasteOn/pasteOff toggle the terminal's
+// bracketed-paste mode; when on, the terminal wraps pasted text in
+// pasteStart … pasteEnd so we can tell a paste apart from typed input.
+const (
+	pasteOn    = "\033[?2004h"
+	pasteOff   = "\033[?2004l"
+	pasteStart = "\033[200~"
+	pasteEnd   = "\033[201~"
+)
+
+// readInput reads one logical submission. Normally that's a single line, but if
+// the input contains a bracketed-paste start marker it accumulates every line
+// up to the end marker into one string, preserving the pasted newlines, so a
+// multi-line paste arrives as a single request instead of being split at the
+// first newline.
+func readInput(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil || !strings.Contains(line, pasteStart) {
+		return stripPasteMarkers(line), err
+	}
+	var b strings.Builder
+	i := strings.Index(line, pasteStart)
+	b.WriteString(line[:i])
+	rest := line[i+len(pasteStart):]
+	for {
+		if j := strings.Index(rest, pasteEnd); j >= 0 {
+			b.WriteString(rest[:j])
+			b.WriteString(rest[j+len(pasteEnd):]) // anything typed after the paste
+			return b.String(), nil
+		}
+		b.WriteString(rest)
+		rest, err = r.ReadString('\n')
+		if err != nil {
+			b.WriteString(rest)
+			return b.String(), err
+		}
+	}
+}
+
+// stripPasteMarkers removes any stray bracketed-paste markers from s, so a
+// single-line paste (or one where the markers landed in an unexpected spot)
+// never leaves escape sequences in the input.
+func stripPasteMarkers(s string) string {
+	s = strings.ReplaceAll(s, pasteStart, "")
+	s = strings.ReplaceAll(s, pasteEnd, "")
+	return s
 }
 
 func isTerminal(f *os.File) bool {
