@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"time"
@@ -137,7 +139,7 @@ func main() {
 		ag.MaxIters = cfg.MaxIters
 	}
 	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
-	stdin := bufio.NewReader(os.Stdin)
+	stdin := &lineReader{in: bufio.NewReader(os.Stdin)}
 
 	ag.OnText = func(delta string) { fmt.Print(delta) }
 	ag.OnToolCall = func(name, args string) {
@@ -152,8 +154,8 @@ func main() {
 		}
 		fmt.Print(preview(name, args))
 		fmt.Printf("%sallow %s? [y/N, a=always] %s", green, name, reset)
-		line, _ := stdin.ReadString('\n')
-		switch strings.ToLower(strings.TrimSpace(stripPasteMarkers(line))) {
+		line, _ := stdin.ReadLine()
+		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "a", "always":
 			cfg.AutoApprove = true // stop asking for the rest of the session
 			fmt.Println(dim + "(auto-approve on — /auto off to re-enable prompts)" + reset)
@@ -175,18 +177,27 @@ func main() {
 		return
 	}
 
-	// Interactive REPL.
+	// Interactive REPL. On a tty, switch input to raw mode so we can read a
+	// pasted multi-line block as one submission (bracketed paste) and echo
+	// keystrokes ourselves, instead of the kernel splitting input at each
+	// newline and echoing the paste markers as literal text. A signal handler
+	// and a defer both restore the terminal so we never leave it raw.
 	fmt.Println(dim + "interactive — type a request; /reset to clear, /help, Ctrl-D to exit" + reset)
-	// Bracketed paste lets us read a pasted multi-line block as one submission
-	// instead of splitting it at the first newline. Only meaningful on a tty.
 	if isTerminal(os.Stdin) {
-		fmt.Print(pasteOn)
-		defer fmt.Print(pasteOff)
+		if restore, ok := makeRawInput(os.Stdin.Fd()); ok {
+			stdin.raw = true
+			fmt.Print(pasteOn)
+			cleanup := func() { fmt.Print(pasteOff); restore() }
+			defer cleanup()
+			sigs := make(chan os.Signal, 1)
+			signal.Notify(sigs, os.Interrupt)
+			go func() { <-sigs; cleanup(); os.Exit(130) }()
+		}
 	}
 	hot := false // tracks whether we've already warned about a near-full context
 	for {
 		fmt.Print(cyan + "› " + reset)
-		line, err := readInput(stdin)
+		line, err := stdin.ReadLine()
 		if err != nil { // EOF
 			fmt.Println()
 			reportExit(coord)
@@ -508,50 +519,104 @@ func head(s string, n int) []string {
 
 // Bracketed-paste control sequences. pasteOn/pasteOff toggle the terminal's
 // bracketed-paste mode; when on, the terminal wraps pasted text in
-// pasteStart … pasteEnd so we can tell a paste apart from typed input.
+// pasteStart … pasteEnd. In raw mode (no kernel echo) the reader consumes these
+// markers itself, so a pasted block's internal newlines never submit the line.
 const (
 	pasteOn    = "\033[?2004h"
 	pasteOff   = "\033[?2004l"
-	pasteStart = "\033[200~"
-	pasteEnd   = "\033[201~"
+	pasteStart = "[200~" // CSI body, with the leading ESC already consumed
+	pasteEnd   = "[201~"
 )
 
-// readInput reads one logical submission. Normally that's a single line, but if
-// the input contains a bracketed-paste start marker it accumulates every line
-// up to the end marker into one string, preserving the pasted newlines, so a
-// multi-line paste arrives as a single request instead of being split at the
-// first newline.
-func readInput(r *bufio.Reader) (string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil || !strings.Contains(line, pasteStart) {
-		return stripPasteMarkers(line), err
+// lineReader reads one submission at a time. On a tty it runs in raw mode and
+// echoes keystrokes itself: a bracketed paste is treated as literal text whose
+// internal newlines are kept rather than submitting the line, which is what
+// lets multi-line pastes arrive as a single request. Off a tty (pipe / one-shot
+// stdin) it falls back to plain line-buffered reads.
+type lineReader struct {
+	in  *bufio.Reader
+	raw bool
+}
+
+func (lr *lineReader) ReadLine() (string, error) {
+	if !lr.raw {
+		return lr.in.ReadString('\n')
 	}
-	var b strings.Builder
-	i := strings.Index(line, pasteStart)
-	b.WriteString(line[:i])
-	rest := line[i+len(pasteStart):]
+	var buf []rune
+	paste := false
 	for {
-		if j := strings.Index(rest, pasteEnd); j >= 0 {
-			b.WriteString(rest[:j])
-			b.WriteString(rest[j+len(pasteEnd):]) // anything typed after the paste
-			return b.String(), nil
-		}
-		b.WriteString(rest)
-		rest, err = r.ReadString('\n')
+		r, _, err := lr.in.ReadRune()
 		if err != nil {
-			b.WriteString(rest)
-			return b.String(), err
+			if len(buf) > 0 {
+				return string(buf), nil
+			}
+			return "", err
+		}
+		switch {
+		case r == 0x1b: // ESC: a paste marker or some other escape sequence
+			switch lr.readEscape() {
+			case pasteStart:
+				paste = true
+			case pasteEnd:
+				paste = false
+			}
+			// other sequences (arrow keys, etc.) are ignored
+		case r == '\r' || r == '\n':
+			fmt.Print("\n") // ONLCR (OPOST kept on) adds the carriage return
+			if paste { // a newline inside a paste is content, not submit
+				buf = append(buf, '\n')
+				continue
+			}
+			return string(buf), nil
+		case r == 0x7f || r == '\b': // backspace
+			if !paste && len(buf) > 0 {
+				buf = buf[:len(buf)-1]
+				fmt.Print("\b \b")
+			}
+		case r == 0x04: // Ctrl-D
+			if len(buf) == 0 {
+				return "", io.EOF
+			}
+		case r == 0x15: // Ctrl-U: clear the line
+			if !paste {
+				for range buf {
+					fmt.Print("\b \b")
+				}
+				buf = buf[:0]
+			}
+		case r < 0x20: // ignore other control bytes
+		default:
+			buf = append(buf, r)
+			fmt.Print(string(r))
 		}
 	}
 }
 
-// stripPasteMarkers removes any stray bracketed-paste markers from s, so a
-// single-line paste (or one where the markers landed in an unexpected spot)
-// never leaves escape sequences in the input.
-func stripPasteMarkers(s string) string {
-	s = strings.ReplaceAll(s, pasteStart, "")
-	s = strings.ReplaceAll(s, pasteEnd, "")
-	return s
+// readEscape consumes the rest of an escape sequence after the ESC byte and
+// returns its body (e.g. "[200~" for a bracketed-paste start). It reads a CSI
+// (ESC [) or SS3 (ESC O) sequence up to its final byte; anything else is
+// returned as the single following rune so it can be ignored.
+func (lr *lineReader) readEscape() string {
+	b, _, err := lr.in.ReadRune()
+	if err != nil {
+		return ""
+	}
+	if b != '[' && b != 'O' {
+		return string(b)
+	}
+	var sb strings.Builder
+	sb.WriteRune(b)
+	for {
+		c, _, err := lr.in.ReadRune()
+		if err != nil {
+			break
+		}
+		sb.WriteRune(c)
+		if c >= 0x40 && c <= 0x7e { // final byte of a CSI/SS3 sequence
+			break
+		}
+	}
+	return sb.String()
 }
 
 func isTerminal(f *os.File) bool {
