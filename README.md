@@ -19,21 +19,42 @@ and richer UX are next.
 go build -o cubcoder .
 ```
 
+## Setup
+
+Run `login` once per machine to store the API key (and, optionally, the model
+and gateway URL). It writes `~/.cubcoder/config.json` (mode `0600`), so the key
+**survives reboots and new SSH sessions** — unlike `export`, which lives for one
+shell only.
+
+```bash
+cubcoder login          # prompts for API key, model (default pre-filled), gateway URL
+```
+
+Non-interactive equivalents, handy for provisioning scripts:
+
+```bash
+cubcoder config set api_key sk-...    # set one field
+cubcoder config show                  # print the saved config (keys masked)
+cubcoder config path                  # print the config file location
+```
+
+Only the API key is required; `model` defaults to `Qwen3.6-35B-A3B-FP8` and
+`base_url` to the LiteLLM gateway. You can also `/login` from inside the REPL.
+
 ## Use
 
 ```bash
-export CUBCODER_API_URL=http://10.10.20.20:8080/v1   # LiteLLM gateway
-export CUBCODER_API_KEY=sk-...                        # engagement virtual key
-export CUBCODER_MODEL=Qwen3.6-35B-A3B-FP8
-
 cubcoder "add a /health endpoint and a test for it"   # one-shot
 cubcoder                                               # interactive REPL
 cubcoder -yes "..."                                    # auto-approve writes/commands
 ```
 
-Flags `-url`, `-key`, `-model` override the env vars. `-max-iters`
-(`CUBCODER_MAX_ITERS`, default 150) caps the tool-loop iterations per request;
-raise it for long orchestration-plus-fixup tasks that hit the cap mid-run.
+Config resolves in this order: **flags > `CUBCODER_*` env vars > config file >
+defaults**. So `-key`/`CUBCODER_API_KEY`, `-url`/`CUBCODER_API_URL`, and
+`-model`/`CUBCODER_MODEL` still override the saved file for a one-off run.
+`-max-iters` (`CUBCODER_MAX_ITERS`, default 150) caps the tool-loop iterations
+per request; raise it for long orchestration-plus-fixup tasks that hit the cap
+mid-run.
 
 ### REPL commands
 
@@ -41,6 +62,7 @@ raise it for long orchestration-plus-fixup tasks that hit the cap mid-run.
 |------------------|-----------------------------------------------------|
 | `/reset`         | clear the conversation                              |
 | `/model [name]`  | show or switch the model mid-session                |
+| `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
 | `/agents`        | list worker agents and their status                 |
 | `/agent <id>`    | show one worker's full log                          |

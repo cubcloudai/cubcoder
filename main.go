@@ -81,6 +81,27 @@ const (
 )
 
 func main() {
+	// Subcommands handled before flag parsing. login and config write the
+	// persistent config file (~/.cubcoder/config.json) so the API key survives
+	// reboots and new shells, instead of living in a session-only env var that
+	// `export` clears on logout.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "login", "--login", "-login":
+			if err := runLogin(); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+				os.Exit(1)
+			}
+			return
+		case "config":
+			if err := runConfig(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+				os.Exit(1)
+			}
+			return
+		}
+	}
+
 	var (
 		url         = flag.String("url", "", "LiteLLM/OpenAI-compatible base URL (env CUBCODER_API_URL)")
 		key         = flag.String("key", "", "API key (env CUBCODER_API_KEY)")
@@ -92,6 +113,20 @@ func main() {
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
+	flag.Usage = func() {
+		fmt.Fprint(os.Stderr, `cubcoder — local coding agent
+
+usage:
+  cubcoder [flags] [prompt]      start a session (or run a one-shot prompt)
+  cubcoder login                 set the API key and model, saved across reboots
+  cubcoder config set <k> <v>    set one config field
+  cubcoder config show           print the saved config (keys masked)
+  cubcoder config path           print the config file location
+
+flags:
+`)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {
@@ -228,6 +263,35 @@ func main() {
 			ag.Provider = np
 			fmt.Println(dim + "switched → " + np.Name() + reset)
 			continue
+		case line == "/login":
+			// Same flow as `cubcoder login`, reading through the REPL's raw-mode
+			// reader. The saved key/model/URL are applied to the live session and
+			// the provider is rebuilt, so the new credentials take effect now
+			// without a restart.
+			fc, err := login(stdin.ReadLine)
+			if err != nil {
+				fmt.Printf("%slogin failed: %v%s\n", red, err, reset)
+				continue
+			}
+			if fc.APIKey != "" {
+				cfg.APIKey = fc.APIKey
+			}
+			if fc.BaseURL != "" {
+				cfg.BaseURL = fc.BaseURL
+			}
+			want := cfg.Model
+			if fc.Model != "" {
+				want = fc.Model
+			}
+			np, err := buildProvider(cfg, want)
+			if err != nil {
+				fmt.Printf("%ssaved, but can't use it yet: %v%s\n", red, err, reset)
+				continue
+			}
+			cfg.Model = want
+			ag.Provider = np
+			fmt.Println(dim + "credentials updated → " + np.Name() + reset)
+			continue
 		case line == "/auto":
 			fmt.Println(dim + "auto-approve: " + onoff(cfg.AutoApprove) + reset)
 			continue
@@ -270,12 +334,148 @@ func main() {
 			printStatus(ag, cfg, coord)
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /auto [on|off] toggle confirmation prompts\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)
 		hot = warnHeadroom(ag, hot)
 	}
+}
+
+// runLogin is the standalone `cubcoder login` subcommand: it reads from stdin
+// with a plain line reader (the terminal is not in raw mode here) and writes the
+// persistent config file. This is the reboot-safe alternative to
+// `export CUBCODER_API_KEY=…`, which only lives for one shell session.
+func runLogin() error {
+	in := bufio.NewReader(os.Stdin)
+	_, err := login(func() (string, error) { return in.ReadString('\n') })
+	return err
+}
+
+// login prompts for the API key, model, and gateway URL and writes them to the
+// persistent config file. Input lines come from readLine — a plain bufio read
+// for the standalone subcommand, or the REPL's raw-mode reader for /login — so
+// the same flow works in both. Empty input keeps the current value (or the
+// shown default), so pressing Enter through the model prompt accepts the
+// built-in default. Returns the saved config so a live session can apply it.
+func login(readLine func() (string, error)) (config.FileConfig, error) {
+	fc, err := config.LoadFile()
+	if err != nil {
+		return fc, err
+	}
+	// secret masks the shown current value (API keys); non-secret fields like the
+	// model and URL display in clear text so the user can see what they'll keep.
+	prompt := func(label, cur, def string, secret bool) string {
+		shown := cur
+		if secret {
+			shown = mask(cur)
+		}
+		switch {
+		case cur != "":
+			fmt.Printf("%s%s%s %s[%s]%s: ", cyan, label, reset, dim, shown, reset)
+		case def != "":
+			fmt.Printf("%s%s%s %s[%s]%s: ", cyan, label, reset, dim, def, reset)
+		default:
+			fmt.Printf("%s%s%s: ", cyan, label, reset)
+		}
+		line, _ := readLine()
+		return strings.TrimSpace(line)
+	}
+
+	if v := prompt("API key", fc.APIKey, "", true); v != "" {
+		fc.APIKey = v
+	}
+	if v := prompt("model", fc.Model, config.DefaultModel, false); v != "" {
+		fc.Model = v
+	}
+	if v := prompt("gateway URL", fc.BaseURL, config.DefaultBaseURL, false); v != "" {
+		fc.BaseURL = v
+	}
+
+	path, err := fc.Save()
+	if err != nil {
+		return fc, err
+	}
+	fmt.Printf("%ssaved → %s%s\n", green, path, reset)
+	if fc.APIKey == "" {
+		fmt.Fprintln(os.Stderr, yellow+"warning: no API key set — the gateway will return 401"+reset)
+	}
+	return fc, nil
+}
+
+// runConfig handles the non-interactive config subcommand:
+//
+//	cubcoder config set <field> <value>   write one field
+//	cubcoder config show                  print the saved config (keys masked)
+//	cubcoder config path                  print the config file location
+func runConfig(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: cubcoder config <set|show|path> …")
+	}
+	switch args[0] {
+	case "path":
+		p, err := config.Path()
+		if err != nil {
+			return err
+		}
+		fmt.Println(p)
+		return nil
+	case "show":
+		fc, err := config.LoadFile()
+		if err != nil {
+			return err
+		}
+		p, _ := config.Path()
+		fmt.Printf("%s# %s%s\n", dim, p, reset)
+		fmt.Printf("api_key            %s\n", maskOrUnset(fc.APIKey))
+		fmt.Printf("model              %s\n", orDefault(fc.Model, config.DefaultModel+" (default)"))
+		fmt.Printf("base_url           %s\n", orDefault(fc.BaseURL, config.DefaultBaseURL+" (default)"))
+		fmt.Printf("anthropic_api_key  %s\n", maskOrUnset(fc.AnthropicKey))
+		return nil
+	case "set":
+		if len(args) < 3 {
+			return fmt.Errorf("usage: cubcoder config set <field> <value>")
+		}
+		fc, err := config.LoadFile()
+		if err != nil {
+			return err
+		}
+		if err := fc.SetField(args[1], args[2]); err != nil {
+			return err
+		}
+		path, err := fc.Save()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%sset %s → %s%s\n", green, args[1], path, reset)
+		return nil
+	default:
+		return fmt.Errorf("unknown config command %q (set|show|path)", args[0])
+	}
+}
+
+// mask hides all but the last 4 characters of a secret for display.
+func mask(s string) string {
+	if len(s) <= 4 {
+		return strings.Repeat("•", len(s))
+	}
+	return strings.Repeat("•", len(s)-4) + s[len(s)-4:]
+}
+
+// maskOrUnset masks a secret, or shows "(unset)" when empty.
+func maskOrUnset(s string) string {
+	if s == "" {
+		return dim + "(unset)" + reset
+	}
+	return mask(s)
+}
+
+// orDefault returns v, or def when v is empty.
+func orDefault(v, def string) string {
+	if v == "" {
+		return dim + def + reset
+	}
+	return v
 }
 
 // buildProvider selects the backend by model name: a "claude*" model uses the

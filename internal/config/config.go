@@ -5,6 +5,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,32 +42,110 @@ const (
 	DefaultMaxIters = 150
 )
 
-type fileConfig struct {
-	BaseURL          string `json:"base_url"`
-	APIKey           string `json:"api_key"`
-	Model            string `json:"model"`
-	MaxTokens        int    `json:"max_tokens"`
-	ContextLimit     int    `json:"context_limit"`
-	MaxIters         int    `json:"max_iters"`
-	AnthropicKey     string `json:"anthropic_api_key"`
-	AnthropicBaseURL string `json:"anthropic_base_url"`
+// FileConfig is the on-disk config (~/.cubcoder/config.json). Exported so the
+// `login` and `config set` CLI commands can read, edit, and rewrite it without
+// disturbing fields they don't touch.
+type FileConfig struct {
+	BaseURL          string `json:"base_url,omitempty"`
+	APIKey           string `json:"api_key,omitempty"`
+	Model            string `json:"model,omitempty"`
+	MaxTokens        int    `json:"max_tokens,omitempty"`
+	ContextLimit     int    `json:"context_limit,omitempty"`
+	MaxIters         int    `json:"max_iters,omitempty"`
+	AnthropicKey     string `json:"anthropic_api_key,omitempty"`
+	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
 }
 
-func loadFile() fileConfig {
-	path := os.Getenv("CUBCODER_CONFIG")
-	if path == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return fileConfig{}
-		}
-		path = filepath.Join(home, ".cubcoder", "config.json")
+// Path is the config file location: $CUBCODER_CONFIG if set, else
+// ~/.cubcoder/config.json.
+func Path() (string, error) {
+	if p := os.Getenv("CUBCODER_CONFIG"); p != "" {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".cubcoder", "config.json"), nil
+}
+
+// LoadFile reads the config file for editing. A missing file is not an error:
+// it returns a zero FileConfig so callers can populate and Save it. A malformed
+// file is an error so `config set` never silently clobbers it.
+func LoadFile() (FileConfig, error) {
+	path, err := Path()
+	if err != nil {
+		return FileConfig{}, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return fileConfig{}
+		if os.IsNotExist(err) {
+			return FileConfig{}, nil
+		}
+		return FileConfig{}, err
 	}
-	var fc fileConfig
-	_ = json.Unmarshal(data, &fc)
+	var fc FileConfig
+	if err := json.Unmarshal(data, &fc); err != nil {
+		return FileConfig{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return fc, nil
+}
+
+// Save writes fc to the config file as indented JSON, creating ~/.cubcoder
+// (0700) and the file (0600) since it holds API keys. Returns the path written.
+func (fc FileConfig) Save() (string, error) {
+	path, err := Path()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	data, err := json.MarshalIndent(fc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// SetField sets one field by its JSON name (e.g. "api_key", "model",
+// "max_tokens"). Int fields parse their value; an unknown field is an error.
+func (fc *FileConfig) SetField(name, value string) error {
+	switch name {
+	case "base_url":
+		fc.BaseURL = value
+	case "api_key":
+		fc.APIKey = value
+	case "model":
+		fc.Model = value
+	case "anthropic_api_key":
+		fc.AnthropicKey = value
+	case "anthropic_base_url":
+		fc.AnthropicBaseURL = value
+	case "max_tokens", "context_limit", "max_iters":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("%s must be an integer: %w", name, err)
+		}
+		switch name {
+		case "max_tokens":
+			fc.MaxTokens = n
+		case "context_limit":
+			fc.ContextLimit = n
+		case "max_iters":
+			fc.MaxIters = n
+		}
+	default:
+		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, max_tokens, context_limit, max_iters)", name)
+	}
+	return nil
+}
+
+func loadFile() FileConfig {
+	fc, _ := LoadFile()
 	return fc
 }
 

@@ -3,6 +3,18 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- Persistent credentials. `cubcoder login` prompts for the API key, model, and
+  gateway URL and writes them to `~/.cubcoder/config.json` (mode `0600`), so the
+  key survives reboots and new shells instead of living in a session-only
+  `export`. `/login` does the same from inside the REPL and applies the new
+  credentials to the running session without a restart. Non-interactive
+  `cubcoder config set <field> <value>`, `config show` (keys masked), and
+  `config path` cover provisioning scripts. Resolution order is unchanged:
+  flags > `CUBCODER_*` env > config file > defaults.
+
 ## [0.1.2] - 2026-06-05
 
 ### Fixed
