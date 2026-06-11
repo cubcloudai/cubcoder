@@ -3,6 +3,23 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.4] - 2026-06-10
+
+### Added
+- Interactive command input. In an interactive session (stdin and stdout are a
+  terminal), `run_command` runs on a pseudo-terminal connected to your terminal,
+  so a command that prompts for input now works: `sudo`, `ssh`, or anything that
+  reads a password from `/dev/tty` shows its prompt live and lets you type the
+  answer. Command output is mirrored to the screen and captured for the model at
+  the same time. Off a tty (pipes, one-shot with redirected I/O) and for
+  background worker agents, commands stay captured and non-interactive as before.
+
+### Changed
+- Interactive sessions now stream command output live to the terminal; the model
+  still receives the captured result. The pseudo-terminal bridge adds a
+  dependency on `github.com/creack/pty`, a pure-Go library, so the build stays a
+  static, CGO-free binary.
+
 ## [0.1.3] - 2026-06-10
 
 ### Added

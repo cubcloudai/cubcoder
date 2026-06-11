@@ -165,7 +165,17 @@ flags:
 	coord := orchestrator.New(cwd, makeWorker)
 	coord.OnProgress = (&liveStatus{enabled: isTerminal(os.Stdout)}).render
 
-	leadTools := tools.New()
+	// The lead runs commands interactively when attached to a terminal, so a
+	// command that prompts (sudo, ssh) can read the user's input. Off a tty
+	// (piped stdin, output redirected) commands stay captured and
+	// non-interactive. Worker agents are never interactive — they run
+	// concurrently and must not touch the terminal.
+	var leadTools *tools.Registry
+	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
+		leadTools = tools.NewInteractive("", &tools.Console{Out: os.Stdout})
+	} else {
+		leadTools = tools.New()
+	}
 	for _, t := range orchestrator.Tools(coord) {
 		leadTools.Register(t)
 	}

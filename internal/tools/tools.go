@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,6 +123,17 @@ type Registry struct {
 	order []string
 }
 
+// Console connects run_command to the user's terminal so commands that prompt
+// for input — sudo, ssh, anything that reads a password — can be answered
+// interactively. Out is where live command output (including the prompt) is
+// mirrored so the user can see it; input is read from the controlling terminal
+// (/dev/tty). Set only for the interactive lead session: a Console is nil for
+// background worker agents, which run concurrently and must not touch the
+// terminal, and for piped/non-tty runs.
+type Console struct {
+	Out io.Writer
+}
+
 // New builds a registry whose tools operate on the process working directory
 // (the original behavior). Equivalent to NewIn("").
 func New() *Registry { return NewIn("") }
@@ -130,8 +142,16 @@ func New() *Registry { return NewIn("") }
 // run commands with root as their working directory. An empty root means the
 // process working directory — file ops use paths as given and commands inherit
 // the process CWD. This lets several agents share one process while each works
-// in its own directory (e.g. a git worktree).
-func NewIn(root string) *Registry {
+// in its own directory (e.g. a git worktree). Commands run non-interactively
+// with their output captured; use NewInteractive to allow terminal input.
+func NewIn(root string) *Registry { return newRegistry(root, nil) }
+
+// NewInteractive is NewIn with a Console attached, so commands that prompt for
+// input can be answered from the terminal. Used for the lead agent in an
+// interactive session on a tty.
+func NewInteractive(root string, con *Console) *Registry { return newRegistry(root, con) }
+
+func newRegistry(root string, con *Console) *Registry {
 	r := &Registry{tools: map[string]*Tool{}}
 	r.register(readFile(root))
 	r.register(listDir(root))
@@ -139,7 +159,7 @@ func NewIn(root string) *Registry {
 	r.register(gitDiff(root))
 	r.register(writeFile(root))
 	r.register(editFile(root))
-	r.register(runCommand(root))
+	r.register(runCommand(root, con))
 	return r
 }
 
@@ -454,12 +474,15 @@ var (
 	commandWaitDelay = 5 * time.Second
 )
 
-func runCommand(root string) *Tool {
+func runCommand(root string, con *Console) *Tool {
 	return &Tool{
 		Name:        "run_command",
-		Description: "Run a shell command in the working directory (sh -c). 120s timeout; on timeout the whole process group is killed. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
+		Description: "Run a shell command in the working directory (sh -c). 120s timeout; on timeout the whole process group is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
 		Mutating:    true,
-		Parameters:  obj(map[string]any{"command": str("shell command line")}, "command"),
+		// When interactive, the command's output streams live to the terminal, so
+		// the agent's "running …" spinner would fight it for the line — suppress it.
+		Quiet:      con != nil,
+		Parameters: obj(map[string]any{"command": str("shell command line")}, "command"),
 		Run: func(args string) (string, error) {
 			var a struct {
 				Command string `json:"command"`
@@ -469,27 +492,44 @@ func runCommand(root string) *Tool {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.Command)
-			cmd.Dir = root // run in this agent's directory (its worktree)
-			// Run the command in its own process group and kill the whole group
-			// on timeout. The default cancel kills only sh, leaving its children
-			// (a test runner, a server) alive and holding the output pipes.
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			cmd.Cancel = func() error {
-				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if con != nil {
+				return runInteractive(ctx, root, a.Command, con)
 			}
-			cmd.WaitDelay = commandWaitDelay
-			out, err := cmd.CombinedOutput()
-			code := 0
-			if cmd.ProcessState != nil {
-				code = cmd.ProcessState.ExitCode()
-			}
-			res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(string(out), "\n"))
-			if ctx.Err() == context.DeadlineExceeded {
-				res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; for servers, start them in the background with output redirected to a file)", commandTimeout)
-			}
-			_ = err
-			return res, nil
+			return runCaptured(ctx, root, a.Command)
 		},
 	}
+}
+
+// runCaptured runs the command non-interactively (stdin is /dev/null) and
+// returns its combined output. This is the default for worker agents and
+// non-tty sessions.
+func runCaptured(ctx context.Context, root, command string) (string, error) {
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	cmd.Dir = root // run in this agent's directory (its worktree)
+	// Run the command in its own process group and kill the whole group
+	// on timeout. The default cancel kills only sh, leaving its children
+	// (a test runner, a server) alive and holding the output pipes.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = commandWaitDelay
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
+	}
+	_ = err
+	return commandResult(ctx, code, string(out)), nil
+}
+
+// commandResult formats a finished command's output the way the model sees it:
+// an exit_code line, the trimmed output, and a timeout note when the deadline
+// fired.
+func commandResult(ctx context.Context, code int, out string) string {
+	res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(out, "\n"))
+	if ctx.Err() == context.DeadlineExceeded {
+		res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; for servers, start them in the background with output redirected to a file)", commandTimeout)
+	}
+	return res
 }

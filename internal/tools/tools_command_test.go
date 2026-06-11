@@ -15,7 +15,7 @@ func runWith(t *testing.T, timeout, waitDelay time.Duration, command string) (st
 	commandTimeout, commandWaitDelay = timeout, waitDelay
 	t.Cleanup(func() { commandTimeout, commandWaitDelay = savedT, savedW })
 
-	tool := runCommand("")
+	tool := runCommand("", nil)
 	start := time.Now()
 	out, err := tool.Run(fmt.Sprintf(`{"command": %q}`, command))
 	if err != nil {
