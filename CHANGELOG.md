@@ -3,6 +3,17 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.6] - 2026-06-14
+
+### Added
+- Startup splash. On an interactive terminal, cubcoder now opens with the
+  CyberBear mascot rendered in truecolor half-block ANSI art, with the app name
+  and version centered beneath it. The art is embedded in the binary (no asset
+  directory to ship) and shows once at launch. A terminal guard keeps it clean
+  everywhere else: off a tty, in one-shot mode, or on a bare console that can't
+  render truecolor (TERM=linux, dumb, vt100, and the like), startup falls back to
+  the existing single-line banner.
+
 ## [0.1.5] - 2026-06-13
 
 ### Added

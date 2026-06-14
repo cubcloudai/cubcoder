@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"cubcoder/internal/agent"
+	"cubcoder/internal/banner"
 	"cubcoder/internal/config"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
@@ -213,7 +214,16 @@ flags:
 		}
 	}
 
-	fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
+	// On an interactive, truecolor-capable terminal, show the CyberBear splash
+	// once at startup (it carries the name and version). Off a tty, in one-shot
+	// mode, or on a bare console that can't render the art, keep a single plain
+	// line so piped/redirected output and limited terminals stay clean.
+	if len(flag.Args()) == 0 && isTerminal(os.Stdout) && banner.Supported() {
+		fmt.Println(banner.Splash("cubcoder", version))
+		fmt.Printf("%s%s (%s)%s\n", dim, p.Name(), cfg.BaseURL, reset)
+	} else {
+		fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
+	}
 	preflight(p)
 
 	// One-shot mode: prompt passed as args.
