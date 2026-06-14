@@ -3,6 +3,20 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.5] - 2026-06-13
+
+### Added
+- Web search and page fetch, both answered from CubCloud infrastructure. The new
+  `web_search` tool queries a self-hosted SearXNG node (no third-party search
+  API, no key) and returns ranked results as title / URL / snippet; `fetch_url`
+  retrieves an http(s) page and strips it to readable text (scripts, styles, and
+  markup removed) so the model can read a result in full. Both tools are
+  read-only, prompt-free, and available to the lead agent and to delegated
+  workers. The search endpoint defaults to the in-fleet node and is overridable
+  with the `search_url` config field, the `CUBCODER_SEARCH_URL` env var, or
+  `cubcoder config set search_url <url>`; `config show` reports it. No new build
+  dependency: HTML-to-text extraction uses the standard library.
+
 ## [0.1.4] - 2026-06-10
 
 ### Added

@@ -23,6 +23,9 @@ type Config struct {
 	// Claude (Anthropic) backend — used when the model name starts with "claude".
 	AnthropicKey     string
 	AnthropicBaseURL string
+
+	// SearchURL is the self-hosted SearXNG base the web_search tool queries.
+	SearchURL string
 }
 
 const (
@@ -54,6 +57,7 @@ type FileConfig struct {
 	MaxIters         int    `json:"max_iters,omitempty"`
 	AnthropicKey     string `json:"anthropic_api_key,omitempty"`
 	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
+	SearchURL        string `json:"search_url,omitempty"`
 }
 
 // Path is the config file location: $CUBCODER_CONFIG if set, else
@@ -125,6 +129,8 @@ func (fc *FileConfig) SetField(name, value string) error {
 		fc.AnthropicKey = value
 	case "anthropic_base_url":
 		fc.AnthropicBaseURL = value
+	case "search_url":
+		fc.SearchURL = value
 	case "max_tokens", "context_limit", "max_iters":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -139,7 +145,7 @@ func (fc *FileConfig) SetField(name, value string) error {
 			fc.MaxIters = n
 		}
 	default:
-		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, max_tokens, context_limit, max_iters)", name)
+		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, max_tokens, context_limit, max_iters)", name)
 	}
 	return nil
 }
@@ -162,6 +168,9 @@ func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, 
 		AutoApprove:      autoApprove,
 		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), fc.AnthropicKey),
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),
+		// Empty leaves the tools package on its built-in DefaultSearchURL; main
+		// injects this via tools.SetSearchURL, which ignores a blank value.
+		SearchURL: firstNonEmpty(os.Getenv("CUBCODER_SEARCH_URL"), fc.SearchURL),
 	}
 }
 

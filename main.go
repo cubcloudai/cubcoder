@@ -135,6 +135,7 @@ flags:
 	}
 
 	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *yes)
+	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
 
 	p, err := buildProvider(cfg, cfg.Model)
 	if err != nil {
@@ -441,6 +442,7 @@ func runConfig(args []string) error {
 		fmt.Printf("model              %s\n", orDefault(fc.Model, config.DefaultModel+" (default)"))
 		fmt.Printf("base_url           %s\n", orDefault(fc.BaseURL, config.DefaultBaseURL+" (default)"))
 		fmt.Printf("anthropic_api_key  %s\n", maskOrUnset(fc.AnthropicKey))
+		fmt.Printf("search_url         %s\n", orDefault(fc.SearchURL, tools.DefaultSearchURL+" (default)"))
 		return nil
 	case "set":
 		if len(args) < 3 {

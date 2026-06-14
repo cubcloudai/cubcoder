@@ -7,10 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -157,6 +161,8 @@ func newRegistry(root string, con *Console) *Registry {
 	r.register(listDir(root))
 	r.register(searchCode(root))
 	r.register(gitDiff(root))
+	r.register(webSearch())
+	r.register(fetchURL())
 	r.register(writeFile(root))
 	r.register(editFile(root))
 	r.register(runCommand(root, con))
@@ -384,6 +390,176 @@ func gitDiff(root string) *Tool {
 				s = s[:50000] + "\n... (diff truncated; narrow with path=)"
 			}
 			return s, nil
+		},
+	}
+}
+
+// ---- web_search (read-only) ----
+
+// DefaultSearchURL is the SearXNG endpoint web_search queries. It points at
+// CubCloud's self-hosted search node, which runs beside the LiteLLM gateway, so
+// a query is answered from CubCloud infrastructure rather than a third-party
+// search API. Override with the search_url config field / CUBCODER_SEARCH_URL.
+const DefaultSearchURL = "http://10.10.20.20:8888"
+
+// searchURL is the active SearXNG base. SetSearchURL overrides it once at
+// startup; web_search reads it per call.
+var searchURL = DefaultSearchURL
+
+// SetSearchURL points web_search at a different SearXNG base. An empty or
+// blank url is ignored, so callers can pass an unset config field harmlessly.
+func SetSearchURL(u string) {
+	if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+		searchURL = u
+	}
+}
+
+// searchResults is the subset of SearXNG's JSON response web_search renders.
+type searchResults struct {
+	Results []struct {
+		Title   string `json:"title"`
+		URL     string `json:"url"`
+		Content string `json:"content"`
+	} `json:"results"`
+}
+
+func webSearch() *Tool {
+	return &Tool{
+		Name:        "web_search",
+		Description: "Search the web via CubCloud's self-hosted search node and return ranked results (title, URL, snippet). Use for current information that is not in the codebase. Read-only; no files change.",
+		Parameters: obj(map[string]any{
+			"query": str("the search query"),
+		}, "query"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				Query string `json:"query"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(a.Query) == "" {
+				return "", fmt.Errorf("query is required")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			endpoint := fmt.Sprintf("%s/search?q=%s&format=json", searchURL, url.QueryEscape(a.Query))
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				return "", err
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return "", fmt.Errorf("search request failed (is the search node at %s up?): %w", searchURL, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return "", fmt.Errorf("search node returned %s", resp.Status)
+			}
+			var payload searchResults
+			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+				return "", fmt.Errorf("decode search results: %w", err)
+			}
+			if len(payload.Results) == 0 {
+				return "(no results)", nil
+			}
+			const maxResults = 8
+			var b strings.Builder
+			for i, r := range payload.Results {
+				if i >= maxResults {
+					break
+				}
+				fmt.Fprintf(&b, "%d. %s\n   %s\n", i+1, strings.TrimSpace(r.Title), strings.TrimSpace(r.URL))
+				if c := strings.TrimSpace(r.Content); c != "" {
+					fmt.Fprintf(&b, "   %s\n", c)
+				}
+			}
+			return strings.TrimRight(b.String(), "\n"), nil
+		},
+	}
+}
+
+// ---- fetch_url (read-only) ----
+
+// HTML-to-text regexes, compiled once. htmlToText is a pragmatic stripper, not a
+// full parser: it drops script/style/comment content, turns block-closing tags
+// into line breaks so structure survives, removes the rest of the markup, and
+// decodes entities. Good enough to hand a page's prose to the model.
+var (
+	reScriptStyle = regexp.MustCompile(`(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>`)
+	reComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reBlockBreak  = regexp.MustCompile(`(?i)</(p|div|li|tr|h[1-6]|section|article|header|footer|blockquote)>|<br\s*/?>`)
+	reTag         = regexp.MustCompile(`(?s)<[^>]+>`)
+	reInlineSpace = regexp.MustCompile(`[ \t\f\v]+`)
+	reBlankLines  = regexp.MustCompile(`\n{3,}`)
+)
+
+func htmlToText(s string) string {
+	s = reScriptStyle.ReplaceAllString(s, " ")
+	s = reComment.ReplaceAllString(s, " ")
+	s = reBlockBreak.ReplaceAllString(s, "\n")
+	s = reTag.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	s = reInlineSpace.ReplaceAllString(s, " ")
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = strings.TrimSpace(ln)
+	}
+	s = reBlankLines.ReplaceAllString(strings.Join(lines, "\n"), "\n\n")
+	return strings.TrimSpace(s)
+}
+
+func fetchURL() *Tool {
+	return &Tool{
+		Name:        "fetch_url",
+		Description: "Fetch an http(s) web page and return its readable text, with HTML markup, scripts, and styles stripped. Pair with web_search to read a result in full. Read-only; no files change.",
+		Parameters: obj(map[string]any{
+			"url": str("the http or https URL to fetch"),
+		}, "url"),
+		Run: func(args string) (string, error) {
+			var a struct {
+				URL string `json:"url"`
+			}
+			if err := parse(args, &a); err != nil {
+				return "", err
+			}
+			parsed, err := url.Parse(strings.TrimSpace(a.URL))
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+				return "", fmt.Errorf("url must be an http or https URL")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+			if err != nil {
+				return "", err
+			}
+			req.Header.Set("User-Agent", "cubcoder web fetcher")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return "", fmt.Errorf("fetch failed: %w", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return "", fmt.Errorf("fetch returned %s", resp.Status)
+			}
+			const maxBytes = 5 << 20 // cap the download at 5 MiB
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+			if err != nil {
+				return "", fmt.Errorf("read body: %w", err)
+			}
+			text := string(body)
+			if strings.Contains(resp.Header.Get("Content-Type"), "html") {
+				text = htmlToText(text)
+			} else {
+				text = strings.TrimSpace(text)
+			}
+			if text == "" {
+				return "(no readable text)", nil
+			}
+			const maxChars = 20000
+			if len(text) > maxChars {
+				text = strings.ToValidUTF8(text[:maxChars], "") + "\n... (truncated)"
+			}
+			return text, nil
 		},
 	}
 }
