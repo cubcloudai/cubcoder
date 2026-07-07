@@ -65,6 +65,7 @@ mid-run.
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
 | `/sudo [forget]` | show or forget the remembered sudo password         |
+| `/label <text>`  | label this window: sets the terminal title (`/label clear` to undo) |
 | `/agents`        | list worker agents and their status                 |
 | `/agent <id>`    | show one worker's full log                          |
 | `/stop <id>`     | stop a running worker                               |
@@ -79,6 +80,14 @@ remember it for the rest of the session; later sudo prompts are then answered
 automatically. The password is held in memory only — never written to disk,
 never shown to the model — and a rejected password is dropped so you can retype
 it. `/sudo forget` clears it early.
+
+Running several sessions at once? `/label Coding Project 1` puts that text in the
+terminal's window/tab title, so each session is identifiable in the title bar,
+tab strip, taskbar, and Alt-Tab switcher. `cubcoder -label "..."` does the same
+at launch for scripted window setups. The label uses the standard xterm title
+sequence, which every mainstream terminal honors (inside tmux, turn on
+`set-titles` to pass it through); the original title is restored on exit.
+`/label clear` removes it early.
 
 ## Parallel agents (orchestrator)
 
@@ -114,6 +123,15 @@ Writes and commands prompt for confirmation unless `-yes`. The lead also gets
 the orchestration tools above. Every tool resolves paths against, and runs in,
 its own agent's working directory, which is what keeps parallel workers
 isolated.
+
+`read_file` handles PDFs: it detects them by content (magic bytes, not
+extension) and returns extracted text with `--- page N ---` markers. When
+poppler's `pdftotext` is installed it is used with `-layout`, which keeps table
+columns aligned — the best mode for financial reports and invoices. Without
+poppler, a pure-Go extractor built into the binary reconstructs lines and rough
+column spacing from glyph coordinates, so PDFs work on a bare client VM too.
+Scanned image-only PDFs have no text layer and report an error (OCR is out of
+scope).
 
 ## Layout
 

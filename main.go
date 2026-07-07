@@ -45,6 +45,7 @@ func (s *spinner) Start(label string) {
 		frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 		t := time.NewTicker(100 * time.Millisecond)
 		defer t.Stop()
+		start := time.Now()
 		i := 0
 		for {
 			select {
@@ -53,7 +54,9 @@ func (s *spinner) Start(label string) {
 				close(s.done)
 				return
 			case <-t.C:
-				fmt.Printf("\r%s%c %s…%s", dim, frames[i%len(frames)], label, reset)
+				// Elapsed time distinguishes "slow but alive" from "hung" while
+				// waiting on the model; it resets per wait, not per turn.
+				fmt.Printf("\r%s%c %s… %s%s", dim, frames[i%len(frames)], label, time.Since(start).Round(time.Second), reset)
 				i++
 			}
 		}
@@ -112,6 +115,7 @@ func main() {
 		ctxLimit    = flag.Int("context-limit", 0, "total context window; caps output to fit (env CUBCODER_CONTEXT_LIMIT; default per backend)")
 		maxIters    = flag.Int("max-iters", 0, "max tool-loop iterations per request (env CUBCODER_MAX_ITERS; default 150)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
+		label       = flag.String("label", "", "label this window: set the terminal title (also /label in the REPL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Usage = func() {
@@ -137,6 +141,14 @@ flags:
 
 	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *yes)
 	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
+
+	// Window label: the terminal title is the highest, most persistent spot we
+	// can put text — it survives scrollback and shows in the window manager.
+	title := &windowTitle{enabled: isTerminal(os.Stdout)}
+	defer title.Clear()
+	if *label != "" {
+		title.Set(*label)
+	}
 
 	p, err := buildProvider(cfg, cfg.Model)
 	if err != nil {
@@ -257,7 +269,7 @@ flags:
 		if restore, ok := makeRawInput(os.Stdin.Fd()); ok {
 			stdin.raw = true
 			fmt.Print(pasteOn)
-			cleanup := func() { fmt.Print(pasteOff); restore() }
+			cleanup := func() { fmt.Print(pasteOff); restore(); title.Clear() }
 			defer cleanup()
 			sigs := make(chan os.Signal, 1)
 			signal.Notify(sigs, os.Interrupt)
@@ -352,6 +364,26 @@ flags:
 				fmt.Println(dim + "(no sudo password was remembered)" + reset)
 			}
 			continue
+		case line == "/label":
+			if title.label != "" {
+				fmt.Println(dim + "window label: " + title.label + reset)
+			} else {
+				fmt.Println(dim + "no window label (/label <text> to set one)" + reset)
+			}
+			continue
+		case line == "/label clear":
+			title.Clear()
+			fmt.Println(dim + "(window label cleared)" + reset)
+			continue
+		case strings.HasPrefix(line, "/label "):
+			if !title.enabled {
+				fmt.Println(dim + "not a terminal — can't set a window title" + reset)
+				continue
+			}
+			l := strings.TrimSpace(strings.TrimPrefix(line, "/label "))
+			title.Set(l)
+			fmt.Println(dim + "window labeled " + strconv.Quote(l) + reset)
+			continue
 		case line == "/agents":
 			printAgents(coord)
 			continue
@@ -383,7 +415,7 @@ flags:
 			printStatus(ag, cfg, coord)
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /sudo [forget] show or forget the remembered sudo password\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)

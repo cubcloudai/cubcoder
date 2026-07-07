@@ -273,7 +273,7 @@ func resolve(root, path string) string {
 func readFile(root string) *Tool {
 	return &Tool{
 		Name:        "read_file",
-		Description: "Read a text file from the working directory and return it with line numbers.",
+		Description: "Read a file from the working directory and return it with line numbers. PDF files are converted to plain text automatically (page markers included; table layout preserved).",
 		Parameters: obj(map[string]any{
 			"path":   str("file path, relative to the working directory or absolute"),
 			"offset": intp("1-indexed line to start from (optional)"),
@@ -288,11 +288,18 @@ func readFile(root string) *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			data, err := os.ReadFile(resolve(root, a.Path))
+			full := resolve(root, a.Path)
+			data, err := os.ReadFile(full)
 			if err != nil {
 				return "", err
 			}
-			lines := strings.Split(string(data), "\n")
+			text := string(data)
+			if isPDF(data) {
+				if text, err = extractPDFText(full); err != nil {
+					return "", fmt.Errorf("%s: %w", a.Path, err)
+				}
+			}
+			lines := strings.Split(text, "\n")
 			start := a.Offset
 			if start < 1 {
 				start = 1

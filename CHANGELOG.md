@@ -3,6 +3,32 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.8] - 2026-07-07
+
+### Added
+- Window labels. `/label <text>` (or `cubcoder -label "..."` at launch) sets
+  the terminal window/tab title, so several concurrent sessions can be told
+  apart and kept ordered in the title bar, tab strip, taskbar, and Alt-Tab
+  switcher. Uses the standard xterm OSC 0 title sequence — honored by every
+  mainstream terminal emulator, no per-window-manager code — with the original
+  title saved on the xterm title stack and restored on exit or `/label clear`.
+  `/label` alone shows the current label.
+- PDF reading. `read_file` now extracts text from PDF files instead of
+  returning binary garbage, so the agent can work with financial reports,
+  invoices, and other PDF documents. Files are detected by magic bytes (any
+  extension works) and returned with `--- page N ---` markers. Extraction
+  prefers poppler's `pdftotext -layout` when installed, which keeps table
+  columns aligned; otherwise a pure-Go extractor compiled into the binary
+  (github.com/ledongthuc/pdf, MIT) reconstructs lines and column spacing from
+  glyph coordinates — no new runtime dependency, still a single static binary.
+  Scanned image-only PDFs (no text layer) report a clear error; OCR is out of
+  scope. Note: the Go module now requires Go 1.24 (was 1.22) for the PDF
+  library; cross-compilation of all four dist targets verified.
+- Spinner elapsed time. The progress spinner now shows how long the current
+  wait has been running (`⠹ thinking… 47s`), so a slow model call or long tool
+  run is distinguishable from a hang. The counter resets per phase (thinking,
+  compacting, running a tool), not per turn.
+
 ## [0.1.7] - 2026-07-07
 
 ### Added
