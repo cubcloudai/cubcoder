@@ -173,8 +173,10 @@ flags:
 	// non-interactive. Worker agents are never interactive — they run
 	// concurrently and must not touch the terminal.
 	var leadTools *tools.Registry
+	var con *tools.Console // non-nil only for the interactive lead session
 	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
-		leadTools = tools.NewInteractive("", &tools.Console{Out: os.Stdout})
+		con = &tools.Console{Out: os.Stdout}
+		leadTools = tools.NewInteractive("", con)
 	} else {
 		leadTools = tools.New()
 	}
@@ -187,6 +189,18 @@ flags:
 	}
 	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
 	stdin := &lineReader{in: bufio.NewReader(os.Stdin)}
+
+	// Let interactive commands ask the user a yes/no question through the
+	// REPL's reader — used to offer remembering a typed sudo password for the
+	// session (see the sudo watch in internal/tools).
+	if con != nil {
+		con.Ask = func(q string) bool {
+			fmt.Printf("%s%s [y/N] %s", green, q, reset)
+			line, _ := stdin.ReadLine()
+			s := strings.ToLower(strings.TrimSpace(line))
+			return s == "y" || s == "yes"
+		}
+	}
 
 	ag.OnText = func(delta string) { fmt.Print(delta) }
 	ag.OnToolCall = func(name, args string) {
@@ -324,6 +338,20 @@ flags:
 			cfg.AutoApprove = false
 			fmt.Println(dim + "auto-approve OFF — will confirm writes and commands" + reset)
 			continue
+		case line == "/sudo":
+			if con != nil && con.SudoRemembered() {
+				fmt.Println(dim + "sudo password: remembered for this session (/sudo forget to clear)" + reset)
+			} else {
+				fmt.Println(dim + "sudo password: not remembered" + reset)
+			}
+			continue
+		case line == "/sudo forget":
+			if con != nil && con.ForgetSudo() {
+				fmt.Println(dim + "(sudo password forgotten)" + reset)
+			} else {
+				fmt.Println(dim + "(no sudo password was remembered)" + reset)
+			}
+			continue
 		case line == "/agents":
 			printAgents(coord)
 			continue
@@ -355,7 +383,7 @@ flags:
 			printStatus(ag, cfg, coord)
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /sudo [forget] show or forget the remembered sudo password\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)

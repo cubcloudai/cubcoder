@@ -64,6 +64,7 @@ mid-run.
 | `/model [name]`  | show or switch the model mid-session                |
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
+| `/sudo [forget]` | show or forget the remembered sudo password         |
 | `/agents`        | list worker agents and their status                 |
 | `/agent <id>`    | show one worker's full log                          |
 | `/stop <id>`     | stop a running worker                               |
@@ -72,6 +73,12 @@ mid-run.
 
 At any confirmation prompt: `y` allow once, `N` deny (default), `a` allow and
 stop asking for the rest of the session (same as `/auto on`).
+
+When a command prompts for a sudo password and you type it, cubcoder offers to
+remember it for the rest of the session; later sudo prompts are then answered
+automatically. The password is held in memory only — never written to disk,
+never shown to the model — and a rejected password is dropped so you can retype
+it. `/sudo forget` clears it early.
 
 ## Parallel agents (orchestrator)
 

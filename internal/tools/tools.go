@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -136,6 +137,53 @@ type Registry struct {
 // terminal, and for piped/non-tty runs.
 type Console struct {
 	Out io.Writer
+	// Ask poses a yes/no question on the terminal and returns the answer. Used
+	// to offer remembering a typed sudo password for the session. Nil disables
+	// the offer.
+	Ask func(question string) bool
+
+	mu     sync.Mutex
+	sudoPW []byte // session sudo password; memory only, never persisted
+}
+
+// rememberSudo caches the sudo password for the rest of the session, so later
+// sudo prompts in interactive commands are answered without retyping it.
+func (c *Console) rememberSudo(pw []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sudoPW = append(c.sudoPW[:0:0], pw...)
+}
+
+// sudoPassword returns a copy of the remembered sudo password, if any.
+func (c *Console) sudoPassword() ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.sudoPW) == 0 {
+		return nil, false
+	}
+	return append([]byte(nil), c.sudoPW...), true
+}
+
+// SudoRemembered reports whether a sudo password is cached for this session.
+func (c *Console) SudoRemembered() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.sudoPW) > 0
+}
+
+// ForgetSudo zeroes and drops the remembered sudo password, reporting whether
+// one was remembered.
+func (c *Console) ForgetSudo() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.sudoPW) == 0 {
+		return false
+	}
+	for i := range c.sudoPW {
+		c.sudoPW[i] = 0
+	}
+	c.sudoPW = nil
+	return true
 }
 
 // New builds a registry whose tools operate on the process working directory

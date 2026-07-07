@@ -3,6 +3,20 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.7] - 2026-07-07
+
+### Added
+- Session sudo password memory. When an interactive command hits sudo's
+  password prompt and you type the password, cubcoder now offers to remember it
+  for the rest of the session; later sudo prompts are answered automatically
+  (with a `(using remembered sudo password)` note). The password lives in
+  memory only — never written to disk, never included in the output the model
+  sees (sudo's echo-off entry already kept it out of the capture) — and a
+  rejected password is dropped so the next prompt falls back to manual entry.
+  `/sudo` shows whether one is remembered; `/sudo forget` clears it. Detection
+  matches sudo's default `[sudo] password for <user>:` prompt only; ssh
+  passwords are deliberately not cached.
+
 ## [0.1.6] - 2026-06-14
 
 ### Added
