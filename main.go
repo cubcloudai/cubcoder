@@ -42,22 +42,29 @@ func (s *spinner) Start(label string) {
 	s.stop = make(chan struct{})
 	s.done = make(chan struct{})
 	go func() {
-		frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+		// ASCII frames only: braille spinners render as identical tofu boxes on
+		// fonts without U+28xx coverage (e.g. DejaVu Sans Mono, Konsole's
+		// default), which reads as a frozen solid block.
+		frames := `|/-\`
 		t := time.NewTicker(100 * time.Millisecond)
 		defer t.Stop()
 		start := time.Now()
-		i := 0
-		for {
+		// Elapsed time distinguishes "slow but alive" from "hung" while waiting
+		// on the model; it resets per wait, not per turn. Frame and counter stay
+		// at normal intensity — dim can be near-invisible on dark schemes, and
+		// this line is the only liveness signal.
+		draw := func(i int) {
+			fmt.Printf("\r%c %s%s…%s %s", frames[i%len(frames)], dim, label, reset, time.Since(start).Round(time.Second))
+		}
+		draw(0) // show immediately; a blank first 100ms looks like a hang
+		for i := 1; ; i++ {
 			select {
 			case <-s.stop:
 				fmt.Print("\r\033[K") // clear the line
 				close(s.done)
 				return
 			case <-t.C:
-				// Elapsed time distinguishes "slow but alive" from "hung" while
-				// waiting on the model; it resets per wait, not per turn.
-				fmt.Printf("\r%s%c %s… %s%s", dim, frames[i%len(frames)], label, time.Since(start).Round(time.Second), reset)
-				i++
+				draw(i)
 			}
 		}
 	}()
