@@ -3,7 +3,7 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
-## [Unreleased]
+## [0.1.12] - 2026-07-11
 
 ### Added
 - Big-document ingestion. A document too large to attach verbatim (past ~60%
