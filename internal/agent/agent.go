@@ -43,6 +43,13 @@ type Agent struct {
 	systemPrompt string
 	messages     []provider.Message
 	attachments  []Attachment // staged documents, consumed by the next Run
+
+	// Server-reported token accounting. usageTokens is the exact prompt size of
+	// the last request; usageCovers is how many history messages that request
+	// included, so messages appended since can be estimated on top. usageCovers
+	// of 0 means no valid reading (none yet, or history was rewritten).
+	usageTokens int
+	usageCovers int
 }
 
 // Attachment is a user-supplied document staged for the next turn (via /attach
@@ -120,14 +127,27 @@ func NewWithSystem(p provider.Provider, t *tools.Registry, system string) *Agent
 // Reset clears the conversation back to a fresh system prompt.
 func (a *Agent) Reset() {
 	a.messages = []provider.Message{{Role: "system", Content: a.systemPrompt}}
+	a.usageCovers = 0
 }
 
-// ContextUsage reports the estimated input-token size of the current
-// conversation (history plus advertised tool schemas, the way a turn is sent)
-// and the model's context window. window is 0 when the backend's window is
-// unknown. It uses the same estimator the loop budgets and compacts against.
+// inputSize is the size of the conversation as the next request would send it:
+// the server's exact reading of the last request, when one exists, plus the
+// estimate for messages appended since — or the pure estimate when no server
+// reading is valid. Server numbers include the chat-template and tool-schema
+// overhead the estimator can only guess at.
+func (a *Agent) inputSize(schemas []provider.ToolSchema) int {
+	if a.usageCovers > 0 && a.usageCovers <= len(a.messages) {
+		return a.usageTokens + provider.EstimateInputTokens(a.messages[a.usageCovers:], nil)
+	}
+	return provider.EstimateInputTokens(a.messages, schemas)
+}
+
+// ContextUsage reports the input-token size of the current conversation
+// (server-reported when available, estimated otherwise) and the model's
+// context window. window is 0 when the backend's window is unknown. It is the
+// same accounting the loop budgets and compacts against.
 func (a *Agent) ContextUsage() (used, window int) {
-	used = provider.EstimateInputTokens(a.messages, a.Tools.Schemas())
+	used = a.inputSize(a.Tools.Schemas())
 	// Staged attachments haven't entered the history yet but will ride the next
 	// turn; count them so /status and the headroom warning see what's coming.
 	for _, at := range a.attachments {
@@ -170,10 +190,17 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 
 		a.spin("thinking")
+		sent := len(a.messages)
 		resp, err := a.Provider.Chat(ctx, a.messages, schemas, stream)
 		a.spinStop() // also covers tool-only turns (no text streamed)
 		if err != nil {
 			return err
+		}
+		if resp.Usage.InputTokens > 0 {
+			// Anchor the exact reading to the messages that request included; the
+			// response and tool results appended below are estimated on top.
+			a.usageTokens = resp.Usage.InputTokens
+			a.usageCovers = sent
 		}
 
 		// A turn cut off at the output token limit has incomplete tool-call
@@ -263,12 +290,33 @@ func (a *Agent) maybeCompact(ctx context.Context, schemas []provider.ToolSchema)
 	if limit <= 0 {
 		return // unknown window: nothing to budget against
 	}
-	if provider.EstimateInputTokens(a.messages, schemas) <= int(compactThreshold*float64(limit)) {
+	threshold := int(compactThreshold * float64(limit))
+	if a.inputSize(schemas) <= threshold {
+		return
+	}
+	// Stage one: elide superseded read_file results in place. Cheap, needs no
+	// model call, and recoverable (the model can re-read); often frees enough
+	// to skip the lossy summary entirely.
+	if a.evictStaleReads() > 0 && a.inputSize(schemas) <= threshold {
 		return
 	}
 	a.spin("compacting")
 	a.compact(ctx, limit)
 	a.spinStop()
+}
+
+// Compact forces a compaction pass now — stale-read eviction, then the same
+// summarize-and-retain the automatic path runs — regardless of the threshold.
+// It returns the input-token accounting before and after, so the caller can
+// report what was reclaimed. Backing the /compact command.
+func (a *Agent) Compact(ctx context.Context) (before, after int) {
+	schemas := a.Tools.Schemas()
+	before = a.inputSize(schemas)
+	a.evictStaleReads()
+	a.spin("compacting")
+	a.compact(ctx, a.Provider.ContextWindow())
+	a.spinStop()
+	return before, a.inputSize(schemas)
 }
 
 func (a *Agent) compact(ctx context.Context, limit int) {
@@ -307,6 +355,10 @@ func (a *Agent) compact(ctx context.Context, limit int) {
 	// Prepend the summary into the first retained user turn. This avoids a
 	// standalone message (which would break Anthropic's role-alternation rules)
 	// and leaves the system prompt byte-identical so its prompt cache survives.
+	// History is rewritten below; the server's last exact reading no longer
+	// describes it.
+	a.usageCovers = 0
+
 	head := "Summary of earlier work in this session:\n" + summary + "\n\n---\n\n"
 	if len(retained) > 0 && retained[0].Role == "user" {
 		retained[0].Content = head + retained[0].Content
@@ -387,6 +439,97 @@ func flatten(rounds [][]provider.Message) []provider.Message {
 		out = append(out, r...)
 	}
 	return out
+}
+
+// ---- stale tool-result eviction ----
+//
+// In a long session the same file gets read repeatedly as it evolves; every
+// stale copy sits in history at up to ~8k tokens until compaction summarizes
+// everything old — lossily. Eviction is the near-lossless first line: replace
+// a read_file result in place with a one-line stub when a later event made it
+// stale, keeping the newest copy verbatim. In-place edits preserve tool-call /
+// tool-result pairing, so both wire formats stay valid.
+//
+// A read is stale when a later read_file call re-read the same path and range,
+// or a later write_file replaced the file outright (the write call's own
+// arguments carry the newer content). edit_file does not evict: it changes one
+// span, and the model still works from the rest of the old read. A write_file
+// that was denied or failed evicts too — the stub's remedy (re-read the file)
+// stays correct either way.
+
+// evictStubMin: results already near stub size aren't worth rewriting — the
+// history edit would invalidate the gateway's prefix cache for no real gain.
+const evictStubMin = 600
+
+func (a *Agent) evictStaleReads() (elided int) {
+	// Tool results carry only the call ID; the path and range live in the
+	// assistant message that issued the call.
+	type readArgs struct {
+		Path   string `json:"path"`
+		Offset int    `json:"offset"`
+		Limit  int    `json:"limit"`
+	}
+	calls := map[string]readArgs{} // read_file call ID → parsed args
+	for _, m := range a.messages {
+		for _, tc := range m.ToolCalls {
+			if tc.Name != "read_file" {
+				continue
+			}
+			var ra readArgs
+			if json.Unmarshal([]byte(tc.Args), &ra) != nil || ra.Path == "" {
+				continue
+			}
+			// Normalize to the tool's own defaults so "read x.go" and
+			// "read x.go from line 1" compare equal.
+			if ra.Offset < 1 {
+				ra.Offset = 1
+			}
+			if ra.Limit <= 0 {
+				ra.Limit = 2000
+			}
+			calls[tc.ID] = ra
+		}
+	}
+	if len(calls) == 0 {
+		return 0
+	}
+
+	// Walk newest → oldest: the first sighting of a (path, range) is the copy
+	// to keep; anything older it shadows is stale. A write_file marks its path
+	// so every earlier read of it is stale regardless of range.
+	seen := map[readArgs]bool{}
+	written := map[string]bool{}
+	for i := len(a.messages) - 1; i >= 0; i-- {
+		m := &a.messages[i]
+		for _, tc := range m.ToolCalls {
+			if tc.Name == "write_file" {
+				var wa struct {
+					Path string `json:"path"`
+				}
+				if json.Unmarshal([]byte(tc.Args), &wa) == nil && wa.Path != "" {
+					written[wa.Path] = true
+				}
+			}
+		}
+		if m.Role != "tool" || m.Name != "read_file" || len(m.Content) < evictStubMin {
+			continue
+		}
+		ra, ok := calls[m.ToolCallID]
+		if !ok {
+			continue
+		}
+		if seen[ra] || written[ra.Path] {
+			m.Content = fmt.Sprintf("[superseded: this read of %s was replaced by a newer read or write later in the session; call read_file again if the content matters]", ra.Path)
+			elided++
+			continue
+		}
+		seen[ra] = true
+	}
+	if elided > 0 {
+		// History was rewritten; the server's last exact reading is stale.
+		a.usageCovers = 0
+	}
+	return elided
 }
 
 // ---- tool-result capping ----

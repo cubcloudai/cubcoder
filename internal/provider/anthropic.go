@@ -182,9 +182,24 @@ type antStreamEvent struct {
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"` // carried on message_delta events
 	} `json:"delta"`
+	// message_start carries input usage; message_delta carries output usage.
+	Message *struct {
+		Usage antUsage `json:"usage"`
+	} `json:"message"`
+	Usage *antUsage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+// antUsage is Anthropic's usage block. The true prompt size is the sum of the
+// three input fields: input_tokens excludes whatever was served from or
+// written to the prompt cache.
+type antUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
 }
 
 func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, error) {
@@ -196,6 +211,7 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 	}
 	blocks := map[int]*acc{}
 	var stopReason string
+	var usage Usage
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -210,6 +226,11 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 			continue
 		}
 		switch ev.Type {
+		case "message_start":
+			if ev.Message != nil {
+				u := ev.Message.Usage
+				usage.InputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+			}
 		case "content_block_start":
 			b := &acc{kind: "text"}
 			if ev.ContentBlock != nil {
@@ -236,6 +257,9 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				stopReason = ev.Delta.StopReason
 			}
+			if ev.Usage != nil {
+				usage.OutputTokens = ev.Usage.OutputTokens
+			}
 		case "error":
 			if ev.Error != nil {
 				return nil, fmt.Errorf("claude error: %s", ev.Error.Message)
@@ -249,7 +273,7 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 	}
 
 	// Assemble in block-index order.
-	out := &Response{Truncated: stopReason == "max_tokens"}
+	out := &Response{Truncated: stopReason == "max_tokens", Usage: usage}
 	for i := 0; i < len(blocks); i++ {
 		b := blocks[i]
 		if b == nil {

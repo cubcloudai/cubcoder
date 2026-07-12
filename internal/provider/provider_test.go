@@ -236,3 +236,60 @@ func TestOpenAIPing(t *testing.T) {
 		}
 	})
 }
+
+// The OpenAI client must ask for stream usage and surface the final usage
+// chunk (empty choices) as exact token counts on the Response.
+func TestOpenAIChatParsesStreamUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), `"include_usage":true`) {
+			t.Errorf("request must ask for stream usage, got body: %s", body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":56}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	o := NewOpenAI(srv.URL, "key", "model")
+	resp, err := o.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.Content != "hi" {
+		t.Errorf("content = %q, want %q", resp.Content, "hi")
+	}
+	if resp.Usage.InputTokens != 1234 || resp.Usage.OutputTokens != 56 {
+		t.Errorf("usage = %+v, want input 1234 / output 56", resp.Usage)
+	}
+}
+
+// The Anthropic stream reports input usage on message_start — split across the
+// plain and cache fields, which must be summed to the true prompt size — and
+// output usage on message_delta.
+func TestAnthropicParseStreamUsage(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":40,"cache_read_input_tokens":860}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}`,
+		`data: {"type":"message_stop"}`,
+	}, "\n\n") + "\n\n"
+
+	a := &Anthropic{}
+	resp, err := a.parseStream(strings.NewReader(stream), nil)
+	if err != nil {
+		t.Fatalf("parseStream: %v", err)
+	}
+	if resp.Content != "hello" {
+		t.Errorf("content = %q, want %q", resp.Content, "hello")
+	}
+	if resp.Usage.InputTokens != 1000 {
+		t.Errorf("input tokens = %d, want 1000 (plain + cache creation + cache read)", resp.Usage.InputTokens)
+	}
+	if resp.Usage.OutputTokens != 42 {
+		t.Errorf("output tokens = %d, want 42", resp.Usage.OutputTokens)
+	}
+}

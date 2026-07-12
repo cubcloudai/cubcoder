@@ -49,6 +49,18 @@ type Response struct {
 	// A turn cut off mid-tool-call has incomplete JSON arguments, so the agent
 	// must not record or execute them.
 	Truncated bool
+	// Usage is the server's exact token accounting for this request, when the
+	// backend reports it. Zero values mean unknown; callers must fall back to
+	// EstimateInputTokens.
+	Usage Usage
+}
+
+// Usage is the server-reported token count for one request. InputTokens is the
+// full prompt as the server tokenized it (history + tool schemas + template
+// overhead — everything the estimator can only guess at).
+type Usage struct {
+	InputTokens  int
+	OutputTokens int
 }
 
 // StreamFunc receives assistant text as it streams. May be nil.

@@ -3,6 +3,29 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- `/compact` command. Forces a compaction pass now instead of waiting for the
+  automatic 75% threshold, and reports the tokens reclaimed. Useful before
+  starting a new large task in a long-lived session.
+- Stale-read eviction. Before (and instead of) lossy summary compaction, tool
+  results from `read_file` that a later call superseded — the same path and
+  range re-read, or the file replaced outright by `write_file` — are elided in
+  place to a one-line stub naming the file. The newest copy of each read stays
+  verbatim, tool-call/result pairing stays wire-valid for both backends, and
+  the model can always re-read the file, so unlike summarization nothing is
+  irrecoverably lost. In long sessions where the same files are read repeatedly
+  as they evolve, this often frees enough space to skip summarization entirely.
+- Exact token accounting. Both backends now report the server's real token
+  usage per request (`stream_options.include_usage` on the OpenAI path; usage
+  events, summed across cache fields, on the Anthropic path). Context tracking
+  anchors on the server's exact reading of the last request and estimates only
+  the messages appended since, so `/status`, the headroom warning, and the
+  compaction threshold work from real numbers instead of the deliberately
+  conservative 3-bytes-per-token guess — the window no longer compacts early
+  on systematic overestimation.
+
 ## [0.1.10] - 2026-07-11
 
 ### Added

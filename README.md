@@ -62,6 +62,7 @@ mid-run.
 | Command          | Effect                                              |
 |------------------|-----------------------------------------------------|
 | `/reset`         | clear the conversation                              |
+| `/compact`       | shrink the conversation now: evict stale reads, summarize old turns |
 | `/model [name]`  | show or switch the model mid-session                |
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
@@ -88,6 +89,14 @@ are consumed by that message. A document too large for the model's context
 window is refused with the token counts, since a single oversized message can
 never be compacted away — for those, ask about the file by path and the model
 will read it in pages.
+
+Context is managed automatically: token counts come from the server's exact
+accounting per request (not a guess), and when the conversation passes 75% of
+the model's window, cubcoder first elides stale `read_file` results that a
+later read or write superseded — near-lossless, since the model can always
+re-read — and only then summarizes the oldest turns. `/compact` runs the same
+pass on demand and reports the tokens reclaimed; `/status` shows the current
+usage and headroom.
 
 When a command prompts for a sudo password and you type it, cubcoder offers to
 remember it for the rest of the session; later sudo prompts are then answered

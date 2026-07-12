@@ -386,3 +386,164 @@ func TestContextUsageAndMessageCountGrow(t *testing.T) {
 		t.Errorf("message count did not grow: %d -> %d", msgs0, a.MessageCount())
 	}
 }
+
+// ---- stale-read eviction ----
+
+// An older read_file result must be elided once a later call re-reads the same
+// path and range (default args normalize equal to explicit ones), while reads
+// of other ranges and the newest copy stay verbatim — and the stub keeps the
+// tool-result wiring intact.
+func TestEvictStaleReadsElidesSupersededCopies(t *testing.T) {
+	big := strings.Repeat("line of code\n", 100) // well past evictStubMin
+	a := New(&stubProvider{}, tools.New())
+	a.messages = []provider.Message{
+		{Role: "system", Content: SystemPrompt},
+		{Role: "user", Content: "work on main.go"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: `{"path":"main.go"}`}}},
+		{Role: "tool", Content: "OLD-READ " + big, ToolCallID: "c1", Name: "read_file"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c2", Name: "read_file", Args: `{"path":"main.go","offset":50,"limit":40}`}}},
+		{Role: "tool", Content: "RANGE-READ " + big, ToolCallID: "c2", Name: "read_file"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c3", Name: "read_file", Args: `{"path":"main.go","offset":1,"limit":2000}`}}},
+		{Role: "tool", Content: "NEW-READ " + big, ToolCallID: "c3", Name: "read_file"},
+	}
+
+	if n := a.evictStaleReads(); n != 1 {
+		t.Fatalf("want exactly 1 elided read, got %d", n)
+	}
+	if containsMsg(a.messages, "OLD-READ") {
+		t.Error("superseded read must be elided")
+	}
+	if !containsMsg(a.messages, "NEW-READ") {
+		t.Error("newest read must be kept verbatim")
+	}
+	if !containsMsg(a.messages, "RANGE-READ") {
+		t.Error("a read of a different range is not superseded")
+	}
+	stub := a.messages[3]
+	if stub.Role != "tool" || stub.ToolCallID != "c1" || stub.Name != "read_file" {
+		t.Error("the stub must keep the tool-result wiring intact")
+	}
+	if !strings.Contains(stub.Content, "main.go") {
+		t.Errorf("the stub should name the file: %q", stub.Content)
+	}
+	assertToolPairing(t, a.messages)
+
+	if n := a.evictStaleReads(); n != 0 {
+		t.Errorf("a second pass must find nothing new, got %d", n)
+	}
+}
+
+// A write_file to a path supersedes every earlier read of it, whatever the
+// range: the file no longer has that content, and the write call's own
+// arguments carry the newer version.
+func TestEvictStaleReadsWriteSupersedesEarlierReads(t *testing.T) {
+	big := strings.Repeat("x", 1000)
+	a := New(&stubProvider{}, tools.New())
+	a.messages = []provider.Message{
+		{Role: "system", Content: SystemPrompt},
+		{Role: "user", Content: "rewrite util.go"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: `{"path":"util.go","offset":10,"limit":30}`}}},
+		{Role: "tool", Content: "STALE-READ " + big, ToolCallID: "c1", Name: "read_file"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c2", Name: "write_file", Args: `{"path":"util.go","content":"new"}`}}},
+		{Role: "tool", Content: "wrote util.go", ToolCallID: "c2", Name: "write_file"},
+	}
+
+	if n := a.evictStaleReads(); n != 1 {
+		t.Fatalf("want 1 elided read, got %d", n)
+	}
+	if containsMsg(a.messages, "STALE-READ") {
+		t.Error("a read made stale by write_file must be elided")
+	}
+	assertToolPairing(t, a.messages)
+}
+
+// Results already small stay untouched: rewriting them saves nothing and
+// needlessly invalidates the gateway's prefix cache.
+func TestEvictStaleReadsSkipsSmallResults(t *testing.T) {
+	a := New(&stubProvider{}, tools.New())
+	a.messages = []provider.Message{
+		{Role: "system", Content: SystemPrompt},
+		{Role: "user", Content: "check main.go"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: `{"path":"main.go"}`}}},
+		{Role: "tool", Content: "SMALL-READ", ToolCallID: "c1", Name: "read_file"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c2", Name: "read_file", Args: `{"path":"main.go"}`}}},
+		{Role: "tool", Content: "SMALL-READ-2", ToolCallID: "c2", Name: "read_file"},
+	}
+	if n := a.evictStaleReads(); n != 0 {
+		t.Fatalf("small results must not be elided, got %d", n)
+	}
+	if !containsMsg(a.messages, "SMALL-READ") {
+		t.Error("small superseded read must survive verbatim")
+	}
+}
+
+// ---- server-reported usage ----
+
+// A server-reported input count must anchor the accounting: the covered prefix
+// uses the exact number, only messages appended since are estimated. Reset
+// drops the anchor.
+func TestServerUsageAnchorsContextUsage(t *testing.T) {
+	stub := &stubProvider{window: 100000, responses: []*provider.Response{
+		{Content: "ok", Usage: provider.Usage{InputTokens: 777, OutputTokens: 3}},
+	}}
+	a := New(stub, tools.New())
+	if err := a.Run(context.Background(), "hi"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if a.usageTokens != 777 || a.usageCovers != 2 {
+		t.Fatalf("anchor not recorded: tokens=%d covers=%d (want 777 covering the 2 sent messages)", a.usageTokens, a.usageCovers)
+	}
+	used, _ := a.ContextUsage()
+	want := 777 + provider.EstimateInputTokens(a.messages[2:], nil)
+	if used != want {
+		t.Errorf("usage must be anchor + suffix estimate: got %d, want %d", used, want)
+	}
+
+	a.Reset()
+	if a.usageCovers != 0 {
+		t.Error("Reset must drop the usage anchor")
+	}
+}
+
+// Rewriting history (eviction) must drop the anchor: the server's reading no
+// longer describes what would be sent.
+func TestEvictionInvalidatesUsageAnchor(t *testing.T) {
+	big := strings.Repeat("y", 1000)
+	a := New(&stubProvider{}, tools.New())
+	a.messages = []provider.Message{
+		{Role: "system", Content: SystemPrompt},
+		{Role: "user", Content: "go"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: `{"path":"a.go"}`}}},
+		{Role: "tool", Content: "OLD " + big, ToolCallID: "c1", Name: "read_file"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c2", Name: "read_file", Args: `{"path":"a.go"}`}}},
+		{Role: "tool", Content: "NEW " + big, ToolCallID: "c2", Name: "read_file"},
+	}
+	a.usageTokens, a.usageCovers = 5000, 6
+
+	if n := a.evictStaleReads(); n != 1 {
+		t.Fatalf("want 1 elided, got %d", n)
+	}
+	if a.usageCovers != 0 {
+		t.Error("eviction rewrote history and must drop the usage anchor")
+	}
+}
+
+// ---- manual /compact ----
+
+// Compact forces the full pass regardless of the threshold and reports the
+// before/after accounting.
+func TestManualCompactShrinksHistory(t *testing.T) {
+	a := New(&stubProvider{window: 4000, summary: "SUMMARY-TEXT"}, tools.New())
+	a.messages = sixRounds()
+
+	before, after := a.Compact(context.Background())
+
+	if after >= before {
+		t.Fatalf("Compact must shrink the accounting: %d -> %d", before, after)
+	}
+	if !containsMsg(a.messages, "SUMMARY-TEXT") {
+		t.Error("compacted history must carry the summary")
+	}
+	assertToolPairing(t, a.messages)
+}

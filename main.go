@@ -316,6 +316,18 @@ flags:
 			ag.Reset()
 			fmt.Println(dim + "(conversation reset)" + reset)
 			continue
+		case line == "/compact":
+			if ag.MessageCount() <= 1 {
+				fmt.Println(dim + "nothing to compact yet" + reset)
+				continue
+			}
+			before, after := ag.Compact(context.Background())
+			if after < before {
+				fmt.Printf("%scompacted: ~%s → ~%s tokens%s\n", dim, commas(before), commas(after), reset)
+			} else {
+				fmt.Println(dim + "nothing to compact (history is already recent work)" + reset)
+			}
+			continue
 		case line == "/model":
 			fmt.Println(dim + "current model: " + cfg.Model + reset)
 			continue
@@ -448,7 +460,7 @@ flags:
 			printStatus(ag, cfg, coord)
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text or PDF) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text or PDF) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)
@@ -693,7 +705,7 @@ func warnHeadroom(ag *agent.Agent, prev bool) bool {
 	frac := float64(used) / float64(window)
 	switch {
 	case frac >= warnHot && !prev:
-		fmt.Fprintf(os.Stderr, "%scontext ~%d%% full (%s/%s tokens) — /reset to clear or narrow the task; older history will be compacted automatically%s\n",
+		fmt.Fprintf(os.Stderr, "%scontext ~%d%% full (%s/%s tokens) — /compact to shrink it now, /reset to clear; older history compacts automatically%s\n",
 			yellow, int(frac*100), commas(used), commas(window), reset)
 		return true
 	case frac < warnCool:

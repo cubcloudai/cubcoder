@@ -112,6 +112,14 @@ type oaiRequest struct {
 	ToolChoice string       `json:"tool_choice,omitempty"`
 	MaxTokens  int          `json:"max_tokens,omitempty"`
 	Stream     bool         `json:"stream"`
+	// StreamOptions asks for a final chunk carrying exact token usage
+	// (supported by vLLM, LiteLLM, and OpenAI; ignored-or-absent elsewhere
+	// just means Usage stays zero and callers keep estimating).
+	StreamOptions *oaiStreamOptions `json:"stream_options,omitempty"`
+}
+
+type oaiStreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 // streaming delta chunk
@@ -130,13 +138,19 @@ type oaiStreamChunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	// Usage arrives on a final chunk with empty choices when
+	// stream_options.include_usage was requested.
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
 func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
-	req := oaiRequest{Model: o.Model, Stream: true}
+	req := oaiRequest{Model: o.Model, Stream: true, StreamOptions: &oaiStreamOptions{IncludeUsage: true}}
 	for _, m := range messages {
 		om := oaiMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
 		for _, tc := range m.ToolCalls {
@@ -196,6 +210,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 	}
 	var calls []*acc
 	var finishReason string
+	var usage Usage
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -214,6 +229,9 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		}
 		if chunk.Error != nil {
 			return nil, fmt.Errorf("model error: %s", chunk.Error.Message)
+		}
+		if chunk.Usage != nil {
+			usage = Usage{InputTokens: chunk.Usage.PromptTokens, OutputTokens: chunk.Usage.CompletionTokens}
 		}
 		if len(chunk.Choices) == 0 {
 			continue
@@ -246,7 +264,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		return nil, fmt.Errorf("stream read: %w", err)
 	}
 
-	r := &Response{Content: content.String(), Truncated: finishReason == "length"}
+	r := &Response{Content: content.String(), Truncated: finishReason == "length", Usage: usage}
 	for _, a := range calls {
 		if a.name == "" {
 			continue
