@@ -3,7 +3,7 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
-## [Unreleased]
+## [0.1.11] - 2026-07-11
 
 ### Added
 - `/compact` command. Forces a compaction pass now instead of waiting for the
