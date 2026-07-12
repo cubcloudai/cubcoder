@@ -3,7 +3,7 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
-## [Unreleased]
+## [0.1.10] - 2026-07-11
 
 ### Added
 - Document attachments. `/attach <path>` in the REPL (or a repeatable
@@ -17,6 +17,15 @@ tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
   consumed by the message they ride; `/attach clear` drops them. A document
   larger than ~60% of the context window is refused with token counts, since a
   single oversized message can never be compacted away.
+
+## [0.1.9] - 2026-07-07
+
+### Fixed
+- Spinner frames switched from braille to ASCII. Braille frames render as
+  identical tofu boxes on fonts missing U+28xx coverage (DejaVu Sans Mono,
+  Konsole default), making the spinner read as a hang. The first frame now
+  draws immediately, and the frame and elapsed counter stay at normal
+  intensity so the liveness line remains visible on dark color schemes.
 
 ## [0.1.8] - 2026-07-07
 
