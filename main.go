@@ -266,7 +266,7 @@ flags:
 	// running the prompt without a document the user explicitly asked for would
 	// silently answer from the wrong context, worst in scripted one-shot runs.
 	for _, docPath := range attachPaths {
-		if err := attachDoc(ag, docPath); err != nil {
+		if err := attachDoc(ag, docPath, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "%serror: attach %s: %v%s\n", red, docPath, err, reset)
 			os.Exit(1)
 		}
@@ -425,7 +425,16 @@ flags:
 			continue
 		case strings.HasPrefix(line, "/attach "):
 			docPath := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "/attach ")), `"'`)
-			if err := attachDoc(ag, docPath); err != nil {
+			ask := func(prompt string) bool {
+				fmt.Printf("%s%s [y/N] %s", green, prompt, reset)
+				ans, err := stdin.ReadLine()
+				if err != nil {
+					return false
+				}
+				s := strings.ToLower(strings.TrimSpace(ans))
+				return s == "y" || s == "yes"
+			}
+			if err := attachDoc(ag, docPath, ask); err != nil {
 				fmt.Printf("%scan't attach: %v%s\n", red, err, reset)
 			}
 			continue
@@ -720,31 +729,61 @@ type stringList []string
 func (s *stringList) String() string     { return strings.Join(*s, ", ") }
 func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 
+// attachLimitFraction is the largest share of the context window one document
+// may take verbatim: compaction can never shrink a single message below
+// itself, so a bigger one would leave the session permanently over budget.
+const attachLimitFraction = 0.6
+
 // attachDoc extracts a document and stages it on the agent, to be included
-// with the next user message. Oversized documents are refused rather than
-// warned about: compaction can never shrink a single message below itself, so
-// a document past the compaction threshold would leave the session permanently
-// over budget. Documents that fit but crowd the window get a warning.
-func attachDoc(ag *agent.Agent, path string) error {
+// with the next user message. A document past the verbatim limit is offered
+// as a digest instead: the model summarizes it chunk by chunk and the compact
+// result rides the message, with line/page pointers back into the file.
+// confirm gates that digest (it costs model calls and time); nil means
+// proceed with a printed notice — the launch path, where the user already
+// asked for the attachment and there is no prompt loop yet. Documents that
+// fit but crowd the window get a warning.
+func attachDoc(ag *agent.Agent, path string, confirm func(prompt string) bool) error {
 	full := expandHome(path)
+	name := filepath.Base(full)
 	text, err := tools.ExtractDocument(full)
 	if err != nil {
 		return err
 	}
 	est := provider.EstimateInputTokens([]provider.Message{{Role: "user", Content: text}}, nil)
-	if window := ag.Provider.ContextWindow(); window > 0 {
-		if est > int(0.6*float64(window)) {
-			return fmt.Errorf("%s is ~%s tokens — too large for the %s-token context window; ask about the file by path instead and the model will read it in pages with read_file",
-				path, commas(est), commas(window))
+	window := ag.Provider.ContextWindow()
+
+	if window > 0 && est > int(attachLimitFraction*float64(window)) {
+		if confirm != nil {
+			if !confirm(fmt.Sprintf("%s is ~%s tokens — too large to attach verbatim. Digest it instead? The model summarizes it section by section, which can take several minutes", name, commas(est))) {
+				return fmt.Errorf("not attached — ask about the file by path instead and the model will read it in pages with read_file")
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "%s%s is ~%s tokens — too large to attach verbatim; digesting it section by section (this can take several minutes)%s\n",
+				yellow, name, commas(est), reset)
 		}
+		digest, err := ag.DigestDocument(context.Background(), name, full, text)
+		if err != nil {
+			return err
+		}
+		dEst := provider.EstimateInputTokens([]provider.Message{{Role: "user", Content: digest}}, nil)
+		if dEst > int(attachLimitFraction*float64(window)) {
+			return fmt.Errorf("the digest of %s still doesn't fit (~%s tokens); ask about the file by path instead", name, commas(dEst))
+		}
+		ag.Attach(name+" (digest)", digest)
+		fmt.Printf("%sattached digest of %s (~%s tokens, down from ~%s) — included with your next message%s\n",
+			dim, name, commas(dEst), commas(est), reset)
+		return nil
+	}
+
+	if window > 0 {
 		used, _ := ag.ContextUsage()
 		if used+est > int(warnHot*float64(window)) {
 			fmt.Fprintf(os.Stderr, "%swarning: with this attachment the context is ~%d%% full — consider /reset before sending%s\n",
 				yellow, (used+est)*100/window, reset)
 		}
 	}
-	ag.Attach(filepath.Base(full), text)
-	fmt.Printf("%sattached %s (~%s tokens) — included with your next message%s\n", dim, filepath.Base(full), commas(est), reset)
+	ag.Attach(name, text)
+	fmt.Printf("%sattached %s (~%s tokens) — included with your next message%s\n", dim, name, commas(est), reset)
 	return nil
 }
 

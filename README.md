@@ -86,9 +86,13 @@ same way `read_file` does (page markers, table layout preserved); any text
 file passes through as-is. Attachments are staged until you send a message
 (`/attach` lists them, `/status` shows them, `/attach clear` drops them) and
 are consumed by that message. A document too large for the model's context
-window is refused with the token counts, since a single oversized message can
-never be compacted away — for those, ask about the file by path and the model
-will read it in pages.
+window (a single oversized message can never be compacted away) is offered as
+a digest instead: the model summarizes it section by section, and the compact
+digest rides your next message with line and page pointers back into the file,
+so the model can read any section verbatim with read_file when detail matters.
+The REPL asks before digesting, since it costs one model call per section and
+can take several minutes; `-attach` at launch digests automatically with a
+notice.
 
 Context is managed automatically: token counts come from the server's exact
 accounting per request (not a guess), and when the conversation passes 75% of

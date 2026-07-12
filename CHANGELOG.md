@@ -3,6 +3,22 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- Big-document ingestion. A document too large to attach verbatim (past ~60%
+  of the context window, where a single message can never be compacted away)
+  can now be digested instead of refused: the text is split into chunks on
+  line boundaries — snapping page ranges to the PDF extractor's page markers —
+  and the model summarizes each chunk into a compact digest that rides the
+  next message. Every section of the digest is labeled with the line and page
+  range it covers, and the digest names the file path, so the model can pull
+  any section verbatim with read_file when detail matters. In the REPL,
+  `/attach` asks before spending the model calls (a digest can take several
+  minutes); `-attach` at launch proceeds with a notice. Chunks grow past the
+  16k-token target to keep very large documents under 64 model calls, and a
+  document too big even for that is refused with a clear error.
+
 ## [0.1.11] - 2026-07-11
 
 ### Added
