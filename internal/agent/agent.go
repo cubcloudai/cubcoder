@@ -42,6 +42,46 @@ type Agent struct {
 
 	systemPrompt string
 	messages     []provider.Message
+	attachments  []Attachment // staged documents, consumed by the next Run
+}
+
+// Attachment is a user-supplied document staged for the next turn (via /attach
+// or the -attach flag). It rides inside the next user message rather than a
+// separate one, keeping role alternation valid for both wire formats.
+type Attachment struct {
+	Name    string
+	Content string
+}
+
+// Attach stages a document to be included with the next user turn.
+func (a *Agent) Attach(name, content string) {
+	a.attachments = append(a.attachments, Attachment{Name: name, Content: content})
+}
+
+// Attachments returns the staged documents not yet sent.
+func (a *Agent) Attachments() []Attachment {
+	return append([]Attachment(nil), a.attachments...)
+}
+
+// ClearAttachments drops all staged documents.
+func (a *Agent) ClearAttachments() { a.attachments = nil }
+
+// consumeAttachments prepends the staged documents to the user's message and
+// clears the staging area. Each document is fenced with named markers so the
+// model can tell where one ends, the next begins, and the actual request
+// starts — and can cite documents by name.
+func (a *Agent) consumeAttachments(input string) string {
+	if len(a.attachments) == 0 {
+		return input
+	}
+	var b strings.Builder
+	for _, at := range a.attachments {
+		fmt.Fprintf(&b, "--- attached document: %s ---\n%s\n--- end of document: %s ---\n\n",
+			at.Name, strings.TrimRight(at.Content, "\n"), at.Name)
+	}
+	b.WriteString(input)
+	a.attachments = nil
+	return b.String()
 }
 
 // Spinner is an in-place progress indicator. Implementations live in the UI.
@@ -87,7 +127,13 @@ func (a *Agent) Reset() {
 // and the model's context window. window is 0 when the backend's window is
 // unknown. It uses the same estimator the loop budgets and compacts against.
 func (a *Agent) ContextUsage() (used, window int) {
-	return provider.EstimateInputTokens(a.messages, a.Tools.Schemas()), a.Provider.ContextWindow()
+	used = provider.EstimateInputTokens(a.messages, a.Tools.Schemas())
+	// Staged attachments haven't entered the history yet but will ride the next
+	// turn; count them so /status and the headroom warning see what's coming.
+	for _, at := range a.attachments {
+		used += provider.EstimateInputTokens([]provider.Message{{Role: "user", Content: at.Content}}, nil)
+	}
+	return used, a.Provider.ContextWindow()
 }
 
 // MessageCount is the number of messages in the conversation, including the
@@ -96,7 +142,7 @@ func (a *Agent) MessageCount() int { return len(a.messages) }
 
 // Run sends one user turn and drives the tool loop to a final answer.
 func (a *Agent) Run(ctx context.Context, userInput string) error {
-	a.messages = append(a.messages, provider.Message{Role: "user", Content: userInput})
+	a.messages = append(a.messages, provider.Message{Role: "user", Content: a.consumeAttachments(userInput)})
 	schemas := a.Tools.Schemas()
 
 	for i := 0; i < a.MaxIters; i++ {

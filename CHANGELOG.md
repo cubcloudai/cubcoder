@@ -3,6 +3,21 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- Document attachments. `/attach <path>` in the REPL (or a repeatable
+  `-attach` flag at launch) stages a document whose text is injected directly
+  into the next user message, fenced with named markers — no tool call needed,
+  and the file can live anywhere, not just the working directory. PDFs go
+  through the same extraction pipeline as `read_file` (page markers, table
+  layout preserved); text files pass through unchanged; binary and zip-based
+  office formats (docx/xlsx) are refused with guidance. Staged attachments
+  show in `/attach` and `/status`, count toward the context estimate, and are
+  consumed by the message they ride; `/attach clear` drops them. A document
+  larger than ~60% of the context window is refused with token counts, since a
+  single oversized message can never be compacted away.
+
 ## [0.1.8] - 2026-07-07
 
 ### Added

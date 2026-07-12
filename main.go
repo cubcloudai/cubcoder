@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -125,6 +126,8 @@ func main() {
 		label       = flag.String("label", "", "label this window: set the terminal title (also /label in the REPL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
+	var attachPaths stringList
+	flag.Var(&attachPaths, "attach", "attach a document (text or PDF) to the first prompt; repeatable (also /attach in the REPL)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `cubcoder — local coding agent
 
@@ -259,6 +262,16 @@ flags:
 	}
 	preflight(p)
 
+	// Documents attached at launch ride the first prompt. A failed attach exits:
+	// running the prompt without a document the user explicitly asked for would
+	// silently answer from the wrong context, worst in scripted one-shot runs.
+	for _, docPath := range attachPaths {
+		if err := attachDoc(ag, docPath); err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: attach %s: %v%s\n", red, docPath, err, reset)
+			os.Exit(1)
+		}
+	}
+
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
 		run(ag, strings.Join(args, " "))
@@ -391,6 +404,19 @@ flags:
 			title.Set(l)
 			fmt.Println(dim + "window labeled " + strconv.Quote(l) + reset)
 			continue
+		case line == "/attach":
+			printAttachments(ag)
+			continue
+		case line == "/attach clear":
+			ag.ClearAttachments()
+			fmt.Println(dim + "(staged attachments cleared)" + reset)
+			continue
+		case strings.HasPrefix(line, "/attach "):
+			docPath := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "/attach ")), `"'`)
+			if err := attachDoc(ag, docPath); err != nil {
+				fmt.Printf("%scan't attach: %v%s\n", red, err, reset)
+			}
+			continue
 		case line == "/agents":
 			printAgents(coord)
 			continue
@@ -422,7 +448,7 @@ flags:
 			printStatus(ag, cfg, coord)
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text or PDF) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
 			continue
 		}
 		run(ag, line)
@@ -626,6 +652,13 @@ func printStatus(ag *agent.Agent, cfg config.Config, c *orchestrator.Coordinator
 		fmt.Printf("%scontext  ~%s tokens (window unknown)%s\n", dim, commas(used), reset)
 	}
 	fmt.Printf("%shistory  %d messages%s\n", dim, ag.MessageCount(), reset)
+	if atts := ag.Attachments(); len(atts) > 0 {
+		names := make([]string, len(atts))
+		for i, at := range atts {
+			names[i] = at.Name
+		}
+		fmt.Printf("%sattached %s (staged for the next message)%s\n", dim, strings.Join(names, ", "), reset)
+	}
 	fmt.Printf("%sauto     %s%s\n", dim, onoff(cfg.AutoApprove), reset)
 	snaps := c.List()
 	if len(snaps) == 0 {
@@ -667,6 +700,65 @@ func warnHeadroom(ag *agent.Agent, prev bool) bool {
 		return false
 	}
 	return prev
+}
+
+// stringList is a repeatable string flag (-attach a.pdf -attach b.md).
+type stringList []string
+
+func (s *stringList) String() string     { return strings.Join(*s, ", ") }
+func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
+
+// attachDoc extracts a document and stages it on the agent, to be included
+// with the next user message. Oversized documents are refused rather than
+// warned about: compaction can never shrink a single message below itself, so
+// a document past the compaction threshold would leave the session permanently
+// over budget. Documents that fit but crowd the window get a warning.
+func attachDoc(ag *agent.Agent, path string) error {
+	full := expandHome(path)
+	text, err := tools.ExtractDocument(full)
+	if err != nil {
+		return err
+	}
+	est := provider.EstimateInputTokens([]provider.Message{{Role: "user", Content: text}}, nil)
+	if window := ag.Provider.ContextWindow(); window > 0 {
+		if est > int(0.6*float64(window)) {
+			return fmt.Errorf("%s is ~%s tokens — too large for the %s-token context window; ask about the file by path instead and the model will read it in pages with read_file",
+				path, commas(est), commas(window))
+		}
+		used, _ := ag.ContextUsage()
+		if used+est > int(warnHot*float64(window)) {
+			fmt.Fprintf(os.Stderr, "%swarning: with this attachment the context is ~%d%% full — consider /reset before sending%s\n",
+				yellow, (used+est)*100/window, reset)
+		}
+	}
+	ag.Attach(filepath.Base(full), text)
+	fmt.Printf("%sattached %s (~%s tokens) — included with your next message%s\n", dim, filepath.Base(full), commas(est), reset)
+	return nil
+}
+
+// printAttachments lists the staged documents for /attach.
+func printAttachments(ag *agent.Agent) {
+	atts := ag.Attachments()
+	if len(atts) == 0 {
+		fmt.Println(dim + "no staged attachments (/attach <path> to add one)" + reset)
+		return
+	}
+	for _, at := range atts {
+		est := provider.EstimateInputTokens([]provider.Message{{Role: "user", Content: at.Content}}, nil)
+		fmt.Printf("%s  %s (~%s tokens)%s\n", dim, at.Name, commas(est), reset)
+	}
+	fmt.Println(dim + "included with your next message (/attach clear to drop)" + reset)
+}
+
+// expandHome resolves a leading ~ to the user's home directory, so /attach
+// accepts shell-style paths even though no shell expands them here.
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, strings.TrimPrefix(p, "~"))
+		}
+	}
+	return p
 }
 
 // commas formats a non-negative count with thousands separators: 262144 →

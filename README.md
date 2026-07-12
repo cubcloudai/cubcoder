@@ -47,6 +47,7 @@ Only the API key is required; `model` defaults to `Qwen3.6-35B-A3B-FP8` and
 cubcoder "add a /health endpoint and a test for it"   # one-shot
 cubcoder                                               # interactive REPL
 cubcoder -yes "..."                                    # auto-approve writes/commands
+cubcoder -attach report.pdf "summarize the findings"   # document in context (repeatable)
 ```
 
 Config resolves in this order: **flags > `CUBCODER_*` env vars > config file >
@@ -64,6 +65,7 @@ mid-run.
 | `/model [name]`  | show or switch the model mid-session                |
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
+| `/attach <path>` | attach a document (text or PDF) to your next message (`/attach` lists, `/attach clear` drops) |
 | `/sudo [forget]` | show or forget the remembered sudo password         |
 | `/label <text>`  | label this window: sets the terminal title (`/label clear` to undo) |
 | `/agents`        | list worker agents and their status                 |
@@ -74,6 +76,18 @@ mid-run.
 
 At any confirmation prompt: `y` allow once, `N` deny (default), `a` allow and
 stop asking for the rest of the session (same as `/auto on`).
+
+`/attach <path>` (or `-attach` at launch) puts a document straight into the
+prompt context: the file's text rides inside your next message, fenced with
+named markers, so the model reads it without needing a tool call — and the
+file doesn't have to live in the working directory. PDFs are extracted the
+same way `read_file` does (page markers, table layout preserved); any text
+file passes through as-is. Attachments are staged until you send a message
+(`/attach` lists them, `/status` shows them, `/attach clear` drops them) and
+are consumed by that message. A document too large for the model's context
+window is refused with the token counts, since a single oversized message can
+never be compacted away — for those, ask about the file by path and the model
+will read it in pages.
 
 When a command prompts for a sudo password and you type it, cubcoder offers to
 remember it for the rest of the session; later sudo prompts are then answered

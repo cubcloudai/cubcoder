@@ -308,6 +308,62 @@ func TestInvalidToolArgsReturnsCorrectionWithoutRunning(t *testing.T) {
 	}
 }
 
+// A staged attachment must ride inside the next user message (fenced and
+// named), be consumed by that turn, and not leak into later turns.
+func TestAttachmentRidesNextUserTurnOnce(t *testing.T) {
+	stub := &stubProvider{responses: []*provider.Response{{Content: "ok"}, {Content: "ok2"}}}
+	a := New(stub, tools.New())
+	a.Attach("notes.md", "DOC-CONTENT-MARKER\n")
+
+	if err := a.Run(context.Background(), "summarize the doc"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var userMsg string
+	for _, m := range stub.lastSent {
+		if m.Role == "user" {
+			userMsg = m.Content
+		}
+	}
+	for _, want := range []string{
+		"--- attached document: notes.md ---",
+		"DOC-CONTENT-MARKER",
+		"--- end of document: notes.md ---",
+		"summarize the doc",
+	} {
+		if !strings.Contains(userMsg, want) {
+			t.Errorf("user message missing %q:\n%s", want, userMsg)
+		}
+	}
+	if got := len(a.Attachments()); got != 0 {
+		t.Errorf("attachments must be consumed by Run, %d still staged", got)
+	}
+
+	// The second turn's user message must not repeat the document.
+	if err := a.Run(context.Background(), "now refactor"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	last := stub.lastSent[len(stub.lastSent)-1]
+	if last.Role != "user" || strings.Contains(last.Content, "DOC-CONTENT-MARKER") {
+		t.Errorf("attachment leaked into a later turn: %q", last.Content)
+	}
+}
+
+// Staged attachments count toward the reported context usage before they are
+// sent, so /status and the headroom warning see what's coming.
+func TestContextUsageIncludesStagedAttachments(t *testing.T) {
+	a := New(&stubProvider{window: 100000}, tools.New())
+	before, _ := a.ContextUsage()
+	a.Attach("big.txt", strings.Repeat("x", 30000))
+	after, _ := a.ContextUsage()
+	if after <= before+5000 {
+		t.Errorf("usage must grow with a staged attachment: %d -> %d", before, after)
+	}
+	a.ClearAttachments()
+	if cleared, _ := a.ContextUsage(); cleared != before {
+		t.Errorf("usage must return to baseline after clear: %d != %d", cleared, before)
+	}
+}
+
 func TestContextUsageAndMessageCountGrow(t *testing.T) {
 	stub := &stubProvider{responses: []*provider.Response{{Content: "ok"}}, window: 100000}
 	a := New(stub, tools.New())
