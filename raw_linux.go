@@ -31,3 +31,13 @@ func makeRawInput(fd uintptr) (func() error, bool) {
 		return nil
 	}, true
 }
+
+// termWidth reports the terminal's column count, or 0 if it can't be read.
+// The line editor needs it to know where the terminal soft-wraps input.
+func termWidth(fd uintptr) int {
+	var ws struct{ rows, cols, xpix, ypix uint16 }
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws))); e != 0 {
+		return 0
+	}
+	return int(ws.cols)
+}

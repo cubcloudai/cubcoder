@@ -217,8 +217,7 @@ flags:
 	// session (see the sudo watch in internal/tools).
 	if con != nil {
 		con.Ask = func(q string) bool {
-			fmt.Printf("%s%s [y/N] %s", green, q, reset)
-			line, _ := stdin.ReadLine()
+			line, _ := stdin.ReadLine(fmt.Sprintf("%s%s [y/N] %s", green, q, reset))
 			s := strings.ToLower(strings.TrimSpace(line))
 			return s == "y" || s == "yes"
 		}
@@ -236,8 +235,7 @@ flags:
 			return true
 		}
 		fmt.Print(preview(name, args))
-		fmt.Printf("%sallow %s? [y/N, a=always] %s", green, name, reset)
-		line, _ := stdin.ReadLine()
+		line, _ := stdin.ReadLine(fmt.Sprintf("%sallow %s? [y/N, a=always] %s", green, name, reset))
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "a", "always":
 			cfg.AutoApprove = true // stop asking for the rest of the session
@@ -298,8 +296,7 @@ flags:
 	}
 	hot := false // tracks whether we've already warned about a near-full context
 	for {
-		fmt.Print(cyan + "› " + reset)
-		line, err := stdin.ReadLine()
+		line, err := stdin.ReadLine(cyan + "› " + reset)
 		if err != nil { // EOF
 			fmt.Println()
 			reportExit(coord)
@@ -426,8 +423,7 @@ flags:
 		case strings.HasPrefix(line, "/attach "):
 			docPath := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "/attach ")), `"'`)
 			ask := func(prompt string) bool {
-				fmt.Printf("%s%s [y/N] %s", green, prompt, reset)
-				ans, err := stdin.ReadLine()
+				ans, err := stdin.ReadLine(fmt.Sprintf("%s%s [y/N] %s", green, prompt, reset))
 				if err != nil {
 					return false
 				}
@@ -483,17 +479,21 @@ flags:
 // `export CUBCODER_API_KEY=…`, which only lives for one shell session.
 func runLogin() error {
 	in := bufio.NewReader(os.Stdin)
-	_, err := login(func() (string, error) { return in.ReadString('\n') })
+	_, err := login(func(prompt string) (string, error) {
+		fmt.Print(prompt)
+		return in.ReadString('\n')
+	})
 	return err
 }
 
 // login prompts for the API key, model, and gateway URL and writes them to the
-// persistent config file. Input lines come from readLine — a plain bufio read
-// for the standalone subcommand, or the REPL's raw-mode reader for /login — so
-// the same flow works in both. Empty input keeps the current value (or the
-// shown default), so pressing Enter through the model prompt accepts the
-// built-in default. Returns the saved config so a live session can apply it.
-func login(readLine func() (string, error)) (config.FileConfig, error) {
+// persistent config file. Input lines come from readLine — which prints the
+// prompt itself, a plain bufio read for the standalone subcommand or the
+// REPL's raw-mode reader for /login — so the same flow works in both. Empty
+// input keeps the current value (or the shown default), so pressing Enter
+// through the model prompt accepts the built-in default. Returns the saved
+// config so a live session can apply it.
+func login(readLine func(prompt string) (string, error)) (config.FileConfig, error) {
 	fc, err := config.LoadFile()
 	if err != nil {
 		return fc, err
@@ -505,15 +505,16 @@ func login(readLine func() (string, error)) (config.FileConfig, error) {
 		if secret {
 			shown = mask(cur)
 		}
+		var p string
 		switch {
 		case cur != "":
-			fmt.Printf("%s%s%s %s[%s]%s: ", cyan, label, reset, dim, shown, reset)
+			p = fmt.Sprintf("%s%s%s %s[%s]%s: ", cyan, label, reset, dim, shown, reset)
 		case def != "":
-			fmt.Printf("%s%s%s %s[%s]%s: ", cyan, label, reset, dim, def, reset)
+			p = fmt.Sprintf("%s%s%s %s[%s]%s: ", cyan, label, reset, dim, def, reset)
 		default:
-			fmt.Printf("%s%s%s: ", cyan, label, reset)
+			p = fmt.Sprintf("%s%s%s: ", cyan, label, reset)
 		}
-		line, _ := readLine()
+		line, _ := readLine(p)
 		return strings.TrimSpace(line)
 	}
 
@@ -970,12 +971,72 @@ type lineReader struct {
 	raw bool
 }
 
-func (lr *lineReader) ReadLine() (string, error) {
+// ReadLine prints prompt and reads one submission. The editor prints the
+// prompt itself (rather than the caller) because erasing needs the column
+// input starts at: backspace repositions the cursor by replaying the buffer's
+// layout, which is what lets it cross soft-wrapped rows and pasted newlines
+// instead of dying at column 0 like a bare "\b \b". Runes are assumed one
+// column wide (no wcwidth), the same assumption the echo path has always made.
+func (lr *lineReader) ReadLine(prompt string) (string, error) {
+	fmt.Print(prompt)
 	if !lr.raw {
 		return lr.in.ReadString('\n')
 	}
+	width := termWidth(os.Stdin.Fd())
+	if width <= 0 {
+		// Unknown width: input never hard-wraps, so wrap-crossing can't be
+		// tracked, but erasing across pasted newlines still works.
+		width = 1 << 30
+	}
+	start := visibleWidth(prompt) % width
 	var buf []rune
 	paste := false
+	row, col := 0, start // cursor, relative to the row input starts on
+
+	// echo prints r and advances the tracked cursor. A rune that fills the
+	// last column is followed by an explicit newline so the cursor's position
+	// stays deterministic instead of depending on the terminal's pending-wrap
+	// behavior; the screen then matches replay() rune for rune.
+	echo := func(r rune) {
+		if r == '\n' {
+			fmt.Print("\n") // ONLCR (OPOST kept on) adds the carriage return
+			row, col = row+1, 0
+			return
+		}
+		fmt.Print(string(r))
+		col++
+		if col >= width {
+			fmt.Print("\n")
+			row, col = row+1, 0
+		}
+	}
+	// replay recomputes where the cursor lands after buf, using the same
+	// advance rules as echo.
+	replay := func() (r, c int) {
+		r, c = 0, start
+		for _, x := range buf {
+			if x == '\n' {
+				r, c = r+1, 0
+				continue
+			}
+			c++
+			if c >= width {
+				r, c = r+1, 0
+			}
+		}
+		return r, c
+	}
+	// erase moves the cursor back to the end of the (already shortened)
+	// buffer — up rows if needed — and clears from there to end of screen.
+	erase := func() {
+		r, c := replay()
+		if n := row - r; n > 0 {
+			fmt.Printf("\033[%dA", n)
+		}
+		fmt.Printf("\033[%dG\033[J", c+1) // CHA is 1-based
+		row, col = r, c
+	}
+
 	for {
 		r, _, err := lr.in.ReadRune()
 		if err != nil {
@@ -994,34 +1055,67 @@ func (lr *lineReader) ReadLine() (string, error) {
 			}
 			// other sequences (arrow keys, etc.) are ignored
 		case r == '\r' || r == '\n':
-			fmt.Print("\n") // ONLCR (OPOST kept on) adds the carriage return
 			if paste { // a newline inside a paste is content, not submit
 				buf = append(buf, '\n')
+				echo('\n')
 				continue
 			}
+			fmt.Print("\n")
 			return string(buf), nil
 		case r == 0x7f || r == '\b': // backspace
 			if !paste && len(buf) > 0 {
 				buf = buf[:len(buf)-1]
-				fmt.Print("\b \b")
+				erase()
 			}
 		case r == 0x04: // Ctrl-D
 			if len(buf) == 0 {
 				return "", io.EOF
 			}
-		case r == 0x15: // Ctrl-U: clear the line
+		case r == 0x15: // Ctrl-U: clear the whole submission
 			if !paste {
-				for range buf {
-					fmt.Print("\b \b")
-				}
 				buf = buf[:0]
+				erase()
 			}
 		case r < 0x20: // ignore other control bytes
 		default:
 			buf = append(buf, r)
-			fmt.Print(string(r))
+			echo(r)
 		}
 	}
+}
+
+// visibleWidth counts the columns a prompt occupies: ANSI escape sequences are
+// skipped and every remaining rune counts as one column (the editor's usual
+// width assumption).
+func visibleWidth(s string) int {
+	w := 0
+	const (
+		text = iota
+		esc  // just saw ESC
+		csi  // inside ESC [ … , runs to its final byte
+	)
+	state := text
+	for _, r := range s {
+		switch state {
+		case esc:
+			if r == '[' {
+				state = csi
+			} else {
+				state = text // two-byte escape (ESC c etc.) — done
+			}
+		case csi:
+			if r >= 0x40 && r <= 0x7e { // final byte
+				state = text
+			}
+		default:
+			if r == 0x1b {
+				state = esc
+			} else {
+				w++
+			}
+		}
+	}
+	return w
 }
 
 // readEscape consumes the rest of an escape sequence after the ESC byte and
