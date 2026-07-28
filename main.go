@@ -174,12 +174,17 @@ flags:
 	// plain agent rooted at its worktree, auto-approving (it can't prompt), with
 	// its own provider; the coordinator attaches logging hooks.
 	cwd, _ := os.Getwd()
+	// An agents.md in the working directory carries repo-specific instructions.
+	// It rides the system prompt so it survives /reset and compaction. Workers
+	// load it from their own worktree: a tracked agents.md is checked out there.
+	agentsName, agentsBlock := agent.ProjectInstructions(cwd)
 	makeWorker := func(worktree string) (*agent.Agent, error) {
 		wp, err := buildProvider(cfg, cfg.Model)
 		if err != nil {
 			return nil, err
 		}
-		w := agent.New(wp, tools.NewIn(worktree))
+		_, wBlock := agent.ProjectInstructions(worktree)
+		w := agent.NewWithSystem(wp, tools.NewIn(worktree), agent.SystemPrompt+wBlock)
 		if cfg.MaxIters > 0 {
 			w.MaxIters = cfg.MaxIters
 		}
@@ -205,7 +210,7 @@ flags:
 	for _, t := range orchestrator.Tools(coord) {
 		leadTools.Register(t)
 	}
-	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt)
+	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agentsBlock)
 	if cfg.MaxIters > 0 {
 		ag.MaxIters = cfg.MaxIters
 	}
@@ -257,6 +262,9 @@ flags:
 		fmt.Printf("%s%s (%s)%s\n", dim, p.Name(), cfg.BaseURL, reset)
 	} else {
 		fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
+	}
+	if agentsName != "" {
+		fmt.Printf("%sproject instructions loaded from %s%s\n", dim, agentsName, reset)
 	}
 	preflight(p)
 

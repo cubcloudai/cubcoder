@@ -3,6 +3,17 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.14] - 2026-07-28
+
+### Added
+- Project instructions from agents.md. At startup cubcoder looks for an
+  agents.md file in the working directory (any casing, AGENTS.md preferred)
+  and appends its contents to the system prompt, so repo-specific guidance —
+  build commands, conventions, layout — is in context from the first turn.
+  The instructions survive `/reset` and compaction, worker agents load the
+  copy checked out in their own worktree, and a startup line notes which file
+  was loaded. Oversized files are truncated at 32 KiB with a marker.
+
 ## [0.1.12] - 2026-07-11
 
 ### Added
