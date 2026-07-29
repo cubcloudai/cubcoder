@@ -46,6 +46,10 @@ func runInteractive(ctx context.Context, root, command string, con *Console) (st
 	if err != nil {
 		return runCaptured(ctx, root, command)
 	}
+	if con.SuspendInput != nil {
+		resume := con.SuspendInput()
+		defer resume()
+	}
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = root

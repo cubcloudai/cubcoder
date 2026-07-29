@@ -3,6 +3,20 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.15] - 2026-07-29
+
+### Added
+- Esc interrupts the running turn without exiting. Pressing Escape while the
+  model is thinking or streaming cancels the in-flight request and returns to
+  the prompt with the conversation intact — Ctrl-C remains "quit the app". A
+  watcher on /dev/tty listens only while a turn runs; it steps aside for the
+  tool-approval prompt and interactive commands (sudo/ssh), keystrokes typed
+  during a run still reach the next prompt, and arrow keys are recognized as
+  escape sequences rather than cancels. A tool already executing finishes
+  (interrupt takes effect between tools); every recorded tool call still gets
+  a result so the history stays valid for the next request. Raw-mode REPL
+  only — one-shot and piped runs are unchanged.
+
 ## [0.1.14] - 2026-07-28
 
 ### Added

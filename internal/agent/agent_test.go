@@ -547,3 +547,69 @@ func TestManualCompactShrinksHistory(t *testing.T) {
 	}
 	assertToolPairing(t, a.messages)
 }
+
+// An interrupt (Esc cancels the turn's context) arriving after the model
+// returned tool calls must stop the tools from running, yet still record a
+// tool result for every call: a dangling tool_call makes the gateway reject
+// the whole conversation on the next request.
+func TestInterruptAnswersRecordedToolCallsWithoutRunningThem(t *testing.T) {
+	ran := false
+	reg := tools.New()
+	reg.Register(&tools.Tool{
+		Name:        "probe",
+		Description: "test probe",
+		Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+		Run: func(string) (string, error) {
+			ran = true
+			return "probe ran", nil
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stub := &stubProvider{responses: []*provider.Response{
+		{ToolCalls: []provider.ToolCall{
+			{ID: "call_1", Name: "probe", Args: `{}`},
+			{ID: "call_2", Name: "probe", Args: `{}`},
+		}},
+	}}
+	a := New(&cancelingProvider{stubProvider: stub, cancel: cancel}, reg)
+
+	err := a.Run(ctx, "do something slow")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v, want context.Canceled", err)
+	}
+	if ran {
+		t.Fatal("tool ran after the turn was interrupted")
+	}
+
+	// Every recorded tool call must have a matching tool result naming the
+	// interrupt, so the history stays valid for the next turn.
+	results := map[string]string{}
+	for _, m := range a.messages {
+		if m.Role == "tool" {
+			results[m.ToolCallID] = m.Content
+		}
+	}
+	for _, id := range []string{"call_1", "call_2"} {
+		got, ok := results[id]
+		if !ok {
+			t.Fatalf("tool call %s has no tool result in history", id)
+		}
+		if !strings.Contains(got, "interrupted") {
+			t.Fatalf("tool result for %s = %q, want an interrupted marker", id, got)
+		}
+	}
+}
+
+// cancelingProvider cancels the run's context as it returns the scripted
+// response — the moment a real Esc lands relative to a completed Chat call.
+type cancelingProvider struct {
+	*stubProvider
+	cancel context.CancelFunc
+}
+
+func (c *cancelingProvider) Chat(ctx context.Context, m []provider.Message, s []provider.ToolSchema, f provider.StreamFunc) (*provider.Response, error) {
+	r, err := c.stubProvider.Chat(ctx, m, s, f)
+	c.cancel()
+	return r, err
+}

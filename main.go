@@ -14,9 +14,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cubcoder/internal/agent"
 	"cubcoder/internal/banner"
@@ -222,9 +224,17 @@ flags:
 	// session (see the sudo watch in internal/tools).
 	if con != nil {
 		con.Ask = func(q string) bool {
+			stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
+			defer activeEsc.Resume()
 			line, _ := stdin.ReadLine(fmt.Sprintf("%s%s [y/N] %s", green, q, reset))
 			s := strings.ToLower(strings.TrimSpace(line))
 			return s == "y" || s == "yes"
+		}
+		// Interactive commands (sudo, ssh) pump /dev/tty into the child; the
+		// Esc watcher must not race them for keystrokes.
+		con.SuspendInput = func() func() {
+			stdin.inject(activeEsc.Pause())
+			return func() { activeEsc.Resume() }
 		}
 	}
 
@@ -239,6 +249,8 @@ flags:
 		if cfg.AutoApprove {
 			return true
 		}
+		stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
+		defer activeEsc.Resume()
 		fmt.Print(preview(name, args))
 		line, _ := stdin.ReadLine(fmt.Sprintf("%sallow %s? [y/N, a=always] %s", green, name, reset))
 		switch strings.ToLower(strings.TrimSpace(line)) {
@@ -280,7 +292,7 @@ flags:
 
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
-		run(ag, strings.Join(args, " "))
+		run(ag, stdin, strings.Join(args, " "))
 		reportExit(coord)
 		return
 	}
@@ -290,7 +302,7 @@ flags:
 	// keystrokes ourselves, instead of the kernel splitting input at each
 	// newline and echoing the paste markers as literal text. A signal handler
 	// and a defer both restore the terminal so we never leave it raw.
-	fmt.Println(dim + "interactive — type a request; /reset to clear, /help, Ctrl-D to exit" + reset)
+	fmt.Println(dim + "interactive — type a request; Esc interrupts a running turn, /reset to clear, /help, Ctrl-D to exit" + reset)
 	if isTerminal(os.Stdin) {
 		if restore, ok := makeRawInput(os.Stdin.Fd()); ok {
 			stdin.raw = true
@@ -473,10 +485,10 @@ flags:
 			printStatus(ag, cfg, coord)
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text or PDF) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text or PDF) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
-		run(ag, line)
+		run(ag, stdin, line)
 		hot = warnHeadroom(ag, hot)
 	}
 }
@@ -915,8 +927,34 @@ func reportExit(c *orchestrator.Coordinator) {
 	fmt.Println(dim + "remove them with /agents clean, or keep them to merge by hand." + reset)
 }
 
-func run(ag *agent.Agent, input string) {
-	if err := ag.Run(context.Background(), input); err != nil {
+// activeEsc is the Esc watcher for the turn currently in flight, nil between
+// turns. It is package-level because the tool-approval prompt and interactive
+// commands — both of which only ever fire while a turn is running, on the same
+// goroutine — must pause it before they read the terminal themselves.
+var activeEsc *escWatcher
+
+func run(ag *agent.Agent, in *lineReader, input string) {
+	ctx := context.Background()
+	// Esc-to-interrupt needs the raw-mode REPL: off a tty (one-shot, piped)
+	// there is no live keystroke stream to watch, and Ctrl-C already covers
+	// aborting a script.
+	if in != nil && in.raw {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		if w := startEscWatcher(cancel); w != nil {
+			activeEsc = w
+			defer func() {
+				activeEsc = nil
+				in.inject(w.Stop()) // hand type-ahead to the next prompt
+			}()
+		}
+	}
+	if err := ag.Run(ctx, input); err != nil {
+		if errors.Is(err, context.Canceled) {
+			fmt.Println(dim + "(interrupted — conversation kept; send a new message to continue)" + reset)
+			return
+		}
 		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 	}
 }
@@ -975,8 +1013,28 @@ const (
 // lets multi-line pastes arrive as a single request. Off a tty (pipe / one-shot
 // stdin) it falls back to plain line-buffered reads.
 type lineReader struct {
-	in  *bufio.Reader
-	raw bool
+	in      *bufio.Reader
+	raw     bool
+	pending []byte // type-ahead handed back by the Esc watcher; drained first
+}
+
+// inject queues bytes to be read before the live terminal — how keystrokes the
+// Esc watcher consumed during a run reach the prompt they were meant for.
+func (lr *lineReader) inject(b []byte) {
+	if len(b) > 0 {
+		lr.pending = append(lr.pending, b...)
+	}
+}
+
+// readRune pops injected type-ahead before touching the live reader.
+func (lr *lineReader) readRune() (rune, error) {
+	if len(lr.pending) > 0 {
+		r, size := utf8.DecodeRune(lr.pending)
+		lr.pending = lr.pending[size:]
+		return r, nil
+	}
+	r, _, err := lr.in.ReadRune()
+	return r, err
 }
 
 // ReadLine prints prompt and reads one submission. The editor prints the
@@ -1046,7 +1104,7 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 	}
 
 	for {
-		r, _, err := lr.in.ReadRune()
+		r, err := lr.readRune()
 		if err != nil {
 			if len(buf) > 0 {
 				return string(buf), nil
@@ -1131,7 +1189,7 @@ func visibleWidth(s string) int {
 // (ESC [) or SS3 (ESC O) sequence up to its final byte; anything else is
 // returned as the single following rune so it can be ignored.
 func (lr *lineReader) readEscape() string {
-	b, _, err := lr.in.ReadRune()
+	b, err := lr.readRune()
 	if err != nil {
 		return ""
 	}
@@ -1141,7 +1199,7 @@ func (lr *lineReader) readEscape() string {
 	var sb strings.Builder
 	sb.WriteRune(b)
 	for {
-		c, _, err := lr.in.ReadRune()
+		c, err := lr.readRune()
 		if err != nil {
 			break
 		}

@@ -141,6 +141,11 @@ type Console struct {
 	// to offer remembering a typed sudo password for the session. Nil disables
 	// the offer.
 	Ask func(question string) bool
+	// SuspendInput, when set, takes any background terminal reader the host
+	// runs (the REPL's Esc watcher) off /dev/tty for the duration of an
+	// interactive command, so the two never race for keystrokes. It returns
+	// the function that puts the reader back.
+	SuspendInput func() (resume func())
 
 	mu     sync.Mutex
 	sudoPW []byte // session sudo password; memory only, never persisted

@@ -238,13 +238,24 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 
 		for _, tc := range resp.ToolCalls {
-			result := a.dispatch(tc)
+			// After a user interrupt (Esc) stop launching tools, but still
+			// answer every recorded call: a tool_call left without a result
+			// makes the gateway reject the whole conversation next turn.
+			var result string
+			if ctx.Err() != nil {
+				result = "Error: interrupted by the user before this tool ran."
+			} else {
+				result = a.dispatch(tc)
+			}
 			a.messages = append(a.messages, provider.Message{
 				Role:       "tool",
 				Content:    result,
 				ToolCallID: tc.ID,
 				Name:       tc.Name,
 			})
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	return fmt.Errorf("stopped after %d tool iterations without finishing; changes made so far are kept — send another message to continue, or raise the cap with -max-iters / CUBCODER_MAX_ITERS", a.MaxIters)
