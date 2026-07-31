@@ -285,7 +285,7 @@ func TestInvalidToolArgsReturnsCorrectionWithoutRunning(t *testing.T) {
 			"properties": map[string]any{"path": map[string]any{"type": "string"}},
 			"required":   []string{"path"},
 		},
-		Run: func(string) (string, error) { ran = true; return "ok", nil },
+		Run: func(context.Context, string) (string, error) { ran = true; return "ok", nil },
 	})
 
 	stub := &stubProvider{responses: []*provider.Response{
@@ -559,7 +559,7 @@ func TestInterruptAnswersRecordedToolCallsWithoutRunningThem(t *testing.T) {
 		Name:        "probe",
 		Description: "test probe",
 		Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
-		Run: func(string) (string, error) {
+		Run: func(context.Context, string) (string, error) {
 			ran = true
 			return "probe ran", nil
 		},

@@ -31,7 +31,11 @@ type Tool struct {
 	Parameters  map[string]any
 	Mutating    bool // writes files or runs commands → needs permission
 	Quiet       bool // suppress the agent's "running …" spinner — the tool renders its own progress
-	Run         func(args string) (string, error)
+	// Run executes the tool. ctx is the turn's context: it is cancelled when the
+	// user interrupts the turn (Esc), so anything long-running — a command, an
+	// HTTP fetch, a blocking wait — must derive its own deadline from it rather
+	// than context.Background(), or the interrupt can't reach it.
+	Run func(ctx context.Context, args string) (string, error)
 }
 
 // Validate checks raw tool-call arguments against the tool's JSON-schema
@@ -146,6 +150,13 @@ type Console struct {
 	// interactive command, so the two never race for keystrokes. It returns
 	// the function that puts the reader back.
 	SuspendInput func() (resume func())
+	// Interrupt, when set, cancels the turn currently in flight. The
+	// interactive command's input pump calls it on a bare Escape keypress:
+	// the Esc watcher is suspended while a command owns the terminal, so the
+	// pump is the only reader that can see the keystroke — without this, Esc
+	// during a long interactive command would be swallowed by the command's
+	// stdin and the interrupt would silently do nothing.
+	Interrupt func()
 
 	mu     sync.Mutex
 	sudoPW []byte // session sudo password; memory only, never persisted
@@ -284,7 +295,7 @@ func readFile(root string) *Tool {
 			"offset": intp("1-indexed line to start from (optional)"),
 			"limit":  intp("max lines to return (optional, default 2000)"),
 		}, "path"),
-		Run: func(args string) (string, error) {
+		Run: func(_ context.Context, args string) (string, error) {
 			var a struct {
 				Path   string `json:"path"`
 				Offset int    `json:"offset"`
@@ -336,7 +347,7 @@ func listDir(root string) *Tool {
 		Name:        "list_dir",
 		Description: "List directory contents. Directories are suffixed with /.",
 		Parameters:  obj(map[string]any{"path": str("directory to list; defaults to .")}),
-		Run: func(args string) (string, error) {
+		Run: func(_ context.Context, args string) (string, error) {
 			var a struct {
 				Path string `json:"path"`
 			}
@@ -377,7 +388,7 @@ func searchCode(root string) *Tool {
 			"pattern": str("regex pattern (ripgrep syntax)"),
 			"path":    str("directory or file to search; defaults to ."),
 		}, "pattern"),
-		Run: func(args string) (string, error) {
+		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				Pattern string `json:"pattern"`
 				Path    string `json:"path"`
@@ -388,7 +399,7 @@ func searchCode(root string) *Tool {
 			if a.Path == "" {
 				a.Path = "."
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "rg", "--no-heading", "--line-number", "--color=never", "--max-count=50", "--", a.Pattern, a.Path)
 			cmd.Dir = root // relative paths (and ".") resolve inside this agent's directory
@@ -397,6 +408,9 @@ func searchCode(root string) *Tool {
 				return "(no matches)", nil
 			}
 			if err != nil && len(out) == 0 {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				return "", fmt.Errorf("ripgrep error (is rg installed?): %v", err)
 			}
 			return strings.TrimSpace(string(out)), nil
@@ -415,7 +429,7 @@ func gitDiff(root string) *Tool {
 			"staged": map[string]any{"type": "boolean", "description": "show staged (cached) diff instead of unstaged"},
 			"ref":    str("compare the working tree against this ref, e.g. HEAD~1 or main (optional)"),
 		}),
-		Run: func(args string) (string, error) {
+		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				Path   string `json:"path"`
 				Staged bool   `json:"staged"`
@@ -434,12 +448,15 @@ func gitDiff(root string) *Tool {
 			if a.Path != "" {
 				cmdArgs = append(cmdArgs, "--", a.Path)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "git", cmdArgs...)
 			cmd.Dir = root // diff this agent's working directory (its worktree)
 			out, err := cmd.CombinedOutput()
 			if err != nil && len(out) == 0 {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
 				return "", fmt.Errorf("git diff failed: %v", err)
 			}
 			s := strings.TrimSpace(string(out))
@@ -490,7 +507,7 @@ func webSearch() *Tool {
 		Parameters: obj(map[string]any{
 			"query": str("the search query"),
 		}, "query"),
-		Run: func(args string) (string, error) {
+		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				Query string `json:"query"`
 			}
@@ -500,7 +517,7 @@ func webSearch() *Tool {
 			if strings.TrimSpace(a.Query) == "" {
 				return "", fmt.Errorf("query is required")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			endpoint := fmt.Sprintf("%s/search?q=%s&format=json", searchURL, url.QueryEscape(a.Query))
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -575,7 +592,7 @@ func fetchURL() *Tool {
 		Parameters: obj(map[string]any{
 			"url": str("the http or https URL to fetch"),
 		}, "url"),
-		Run: func(args string) (string, error) {
+		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				URL string `json:"url"`
 			}
@@ -586,7 +603,7 @@ func fetchURL() *Tool {
 			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 				return "", fmt.Errorf("url must be an http or https URL")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 			if err != nil {
@@ -635,7 +652,7 @@ func writeFile(root string) *Tool {
 			"path":    str("file path"),
 			"content": str("full file contents"),
 		}, "path", "content"),
-		Run: func(args string) (string, error) {
+		Run: func(_ context.Context, args string) (string, error) {
 			var a struct {
 				Path    string `json:"path"`
 				Content string `json:"content"`
@@ -667,7 +684,7 @@ func editFile(root string) *Tool {
 			"search":  str("exact text to find (must be unique in the file)"),
 			"replace": str("replacement text"),
 		}, "path", "search", "replace"),
-		Run: func(args string) (string, error) {
+		Run: func(_ context.Context, args string) (string, error) {
 			var a struct {
 				Path    string `json:"path"`
 				Search  string `json:"search"`
@@ -716,17 +733,22 @@ func runCommand(root string, con *Console) *Tool {
 		Description: "Run a shell command in the working directory (sh -c). 120s timeout; on timeout the whole process group is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
 		Mutating:    true,
 		// When interactive, the command's output streams live to the terminal, so
-		// the agent's "running …" spinner would fight it for the line — suppress it.
+		// the agent's "running …" spinner would fight it for the line — suppress
+		// it. runInteractive shows its own elapsed-time line when the command goes
+		// quiet (see liveWriter), so long silent commands still signal liveness.
 		Quiet:      con != nil,
 		Parameters: obj(map[string]any{"command": str("shell command line")}, "command"),
-		Run: func(args string) (string, error) {
+		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				Command string `json:"command"`
 			}
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+			// Derive the command's deadline from the turn context: Esc cancels ctx,
+			// which fires cmd.Cancel and kills the whole process group, so an
+			// interrupt no longer waits out a long-running command.
+			ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 			defer cancel()
 			if con != nil {
 				return runInteractive(ctx, root, a.Command, con)
@@ -764,8 +786,11 @@ func runCaptured(ctx context.Context, root, command string) (string, error) {
 // fired.
 func commandResult(ctx context.Context, code int, out string) string {
 	res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(out, "\n"))
-	if ctx.Err() == context.DeadlineExceeded {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
 		res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; for servers, start them in the background with output redirected to a file)", commandTimeout)
+	case context.Canceled:
+		res += "\n(command interrupted by the user before it finished; its process group was killed)"
 	}
 	return res
 }

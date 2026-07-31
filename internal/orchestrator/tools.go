@@ -36,7 +36,7 @@ func delegateTool(c *Coordinator) *tools.Tool {
 			},
 			"required": []string{"name", "task"},
 		},
-		Run: func(args string) (string, error) {
+		Run: func(_ context.Context, args string) (string, error) {
 			var a struct{ Name, Task string }
 			if err := json.Unmarshal([]byte(args), &a); err != nil {
 				return "", err
@@ -69,12 +69,14 @@ func waitTool(c *Coordinator) *tools.Tool {
 				},
 			},
 		},
-		Run: func(args string) (string, error) {
+		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				IDs []string `json:"ids"`
 			}
 			_ = json.Unmarshal([]byte(args), &a)
-			snaps := c.Wait(context.Background(), a.IDs)
+			// The turn context, so Esc breaks out of the wait; the workers keep
+			// running and can be waited on again.
+			snaps := c.Wait(ctx, a.IDs)
 			if len(snaps) == 0 {
 				return "No matching running workers.", nil
 			}
@@ -92,7 +94,7 @@ func checkTool(c *Coordinator) *tools.Tool {
 		Name:        "check_agents",
 		Description: "Non-blocking snapshot of all workers: id, name, status, elapsed time, and last action. Use to poll without waiting.",
 		Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
-		Run: func(string) (string, error) {
+		Run: func(context.Context, string) (string, error) {
 			snaps := c.List()
 			if len(snaps) == 0 {
 				return "No workers have been started.", nil
@@ -119,7 +121,7 @@ func logTool(c *Coordinator) *tools.Tool {
 			"properties": map[string]any{"id": strProp("worker id, e.g. \"w1\"")},
 			"required":   []string{"id"},
 		},
-		Run: func(args string) (string, error) {
+		Run: func(_ context.Context, args string) (string, error) {
 			var a struct{ ID string }
 			if err := json.Unmarshal([]byte(args), &a); err != nil {
 				return "", err

@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -67,18 +68,25 @@ func runInteractive(ctx context.Context, root, command string, con *Console) (st
 
 	watch := &sudoWatch{con: con, answer: ptmx}
 
+	// A liveness line for quiet stretches: the agent's spinner is suppressed for
+	// interactive commands (the command owns the terminal line), so a long
+	// silent command — a compile, a download — would otherwise look frozen.
+	live := startLiveWriter(con.Out)
+
 	// Pump the user's keystrokes (the typed password) into the command.
 	inDone := make(chan struct{})
 	go func() {
-		watch.pumpInput(ptmx, tin)
+		watch.pumpInput(ptmx, tin, con.Interrupt)
 		close(inDone)
 	}()
 
 	// Mirror the command's output to the terminal while capturing it. This
 	// returns when the child exits and the pty master reports EOF/EIO, so it is
-	// also where we block until the command finishes.
+	// also where we block until the command finishes. The terminal mirror goes
+	// through the liveness writer; the model's capture stays raw.
 	var buf bytes.Buffer
-	watch.pumpOutput(io.MultiWriter(con.Out, &buf), ptmx)
+	watch.pumpOutput(io.MultiWriter(live, &buf), ptmx)
+	live.Stop()
 
 	err = cmd.Wait()
 
@@ -96,6 +104,97 @@ func runInteractive(ctx context.Context, root, command string, con *Console) (st
 	_ = err
 	watch.finish(code)
 	return commandResult(ctx, code, buf.String()), nil
+}
+
+// liveSilentAfter is how long an interactive command may go without output
+// before the liveness line appears. Chatty commands never show it; a quiet
+// compile or download gets a heartbeat instead of a frozen terminal.
+const liveSilentAfter = 2 * time.Second
+
+// liveWriter sits between an interactive command's output and the terminal.
+// It passes output through untouched and, when the command goes quiet, draws
+// an in-place elapsed-time line so a long silent stretch doesn't read as a
+// hang. The line is drawn only while the cursor sits at the start of a row
+// (the last output byte was a newline, or nothing has been printed yet):
+// drawing over a partial line would clobber it, and a command animating its
+// own progress with \r counts as output and resets the silence clock anyway.
+type liveWriter struct {
+	mu    sync.Mutex
+	out   io.Writer
+	atBOL bool      // cursor at the beginning of a line: safe to draw and clear
+	shown bool      // a liveness line is currently on screen
+	last  time.Time // when command output last arrived
+	stop  chan struct{}
+	done  chan struct{}
+}
+
+func startLiveWriter(out io.Writer) *liveWriter {
+	w := &liveWriter{
+		out:   out,
+		atBOL: true,
+		last:  time.Now(),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
+	}
+	go w.tick()
+	return w
+}
+
+// Write mirrors a command output chunk to the terminal, clearing any liveness
+// line first so the chunk lands where the command expects the cursor.
+func (w *liveWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(p) > 0 {
+		w.clearLocked()
+		w.last = time.Now()
+		w.atBOL = p[len(p)-1] == '\n'
+	}
+	return w.out.Write(p)
+}
+
+// clearLocked erases the liveness line if one is on screen. Caller holds mu.
+func (w *liveWriter) clearLocked() {
+	if w.shown {
+		fmt.Fprint(w.out, "\r\033[K")
+		w.shown = false
+	}
+}
+
+func (w *liveWriter) tick() {
+	defer close(w.done)
+	// ASCII frames only, matching the REPL spinner: braille frames render as
+	// identical tofu boxes on fonts without U+28xx coverage.
+	frames := `|/-\`
+	start := time.Now()
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for i := 0; ; i++ {
+		select {
+		case <-w.stop:
+			w.mu.Lock()
+			w.clearLocked()
+			w.mu.Unlock()
+			return
+		case <-t.C:
+			w.mu.Lock()
+			if w.atBOL && time.Since(w.last) >= liveSilentAfter {
+				// Frame and elapsed stay at normal intensity — the dim label can be
+				// near-invisible on dark schemes and this is the only liveness signal.
+				fmt.Fprintf(w.out, "\r%c \033[2mrunning (no output for a while)…\033[0m %s",
+					frames[i%len(frames)], time.Since(start).Round(time.Second))
+				w.shown = true
+			}
+			w.mu.Unlock()
+		}
+	}
+}
+
+// Stop clears any liveness line and joins the ticker goroutine, so after Stop
+// returns nothing else writes to the terminal.
+func (w *liveWriter) Stop() {
+	close(w.stop)
+	<-w.done
 }
 
 // sudoPromptRe matches sudo's default password prompt at the tail of the
@@ -140,17 +239,40 @@ func (w *sudoWatch) pumpOutput(dst io.Writer, src io.Reader) {
 	}
 }
 
+// inputEscSeqWait mirrors the REPL Esc watcher's heuristic: a lone ESC byte
+// with no follow-up within this window is the Escape key; arrow keys and other
+// sequences arrive as a single burst within a few milliseconds.
+const inputEscSeqWait = 75 * time.Millisecond
+
 // pumpInput forwards the user's keystrokes to dst (the pty master) while
-// letting the watch observe them for password capture.
-func (w *sudoWatch) pumpInput(dst io.Writer, src io.Reader) {
+// letting the watch observe them for password capture. A bare Escape keypress
+// is not forwarded: it calls interrupt (the turn's cancel) instead, so Esc
+// keeps meaning "stop the turn" while an interactive command owns the
+// terminal. Escape sequences (arrow keys, function keys) pass through intact.
+func (w *sudoWatch) pumpInput(dst io.Writer, src *os.File, interrupt func()) {
 	buf := make([]byte, 1024)
 	for {
+		_ = src.SetReadDeadline(time.Time{}) // block until a key, Close, or a probe below
 		n, err := src.Read(buf)
+		if n == 1 && buf[0] == 0x1b && interrupt != nil {
+			// Bare Escape, or the first byte of a key sequence? Wait briefly for
+			// a continuation; silence means the human pressed Esc.
+			_ = src.SetReadDeadline(time.Now().Add(inputEscSeqWait))
+			m, err2 := src.Read(buf[1:])
+			if m == 0 && errors.Is(err2, os.ErrDeadlineExceeded) {
+				interrupt()
+				continue
+			}
+			n += m
+			err = err2
+		}
 		if n > 0 {
 			_, _ = dst.Write(buf[:n])
 			w.observe(buf[:n])
 		}
-		if err != nil {
+		// A deadline wake is benign (a probe above, or the shutdown nudge that
+		// precedes Close); Close itself ends the pump.
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 			return
 		}
 	}

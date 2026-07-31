@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ func runWith(t *testing.T, timeout, waitDelay time.Duration, command string) (st
 
 	tool := runCommand("", nil)
 	start := time.Now()
-	out, err := tool.Run(fmt.Sprintf(`{"command": %q}`, command))
+	out, err := tool.Run(context.Background(), fmt.Sprintf(`{"command": %q}`, command))
 	if err != nil {
 		t.Fatalf("run_command errored: %v", err)
 	}
@@ -37,6 +38,37 @@ func TestRunCommandReturnsDespiteBackgroundPipeHolder(t *testing.T) {
 	}
 	if !strings.Contains(out, "exit_code=0") {
 		t.Fatalf("sh exited cleanly, want exit_code=0; got %q", out)
+	}
+}
+
+// Cancelling the turn context (the user's Esc) must kill a running command
+// promptly and say so in the result — before this, a command ran to completion
+// (or its 120s timeout) after an interrupt.
+func TestRunCommandCancelKillsRunningCommand(t *testing.T) {
+	savedW := commandWaitDelay
+	commandWaitDelay = 300 * time.Millisecond
+	t.Cleanup(func() { commandWaitDelay = savedW })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	tool := runCommand("", nil)
+	start := time.Now()
+	out, err := tool.Run(ctx, `{"command": "echo started && sleep 30 && echo unreachable"}`)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("run_command errored: %v", err)
+	}
+	if took > 5*time.Second {
+		t.Fatalf("cancel took %v to stop the command; want prompt group kill", took)
+	}
+	if !strings.Contains(out, "interrupted by the user") {
+		t.Fatalf("interrupt must be reported to the model; got %q", out)
+	}
+	if strings.Contains(out, "unreachable") {
+		t.Fatalf("command continued past the cancel; got %q", out)
 	}
 }
 

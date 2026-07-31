@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +36,7 @@ func TestRootedWriteRead(t *testing.T) {
 	if !ok {
 		t.Fatal("write_file not registered")
 	}
-	if _, err := wf.Run(`{"path":"sub/hello.txt","content":"hi there"}`); err != nil {
+	if _, err := wf.Run(context.Background(), `{"path":"sub/hello.txt","content":"hi there"}`); err != nil {
 		t.Fatalf("write_file: %v", err)
 	}
 
@@ -48,7 +49,7 @@ func TestRootedWriteRead(t *testing.T) {
 
 	// read_file with the same relative path reads it back through the root.
 	rf, _ := r.Get("read_file")
-	out, err := rf.Run(`{"path":"sub/hello.txt"}`)
+	out, err := rf.Run(context.Background(), `{"path":"sub/hello.txt"}`)
 	if err != nil {
 		t.Fatalf("read_file: %v", err)
 	}

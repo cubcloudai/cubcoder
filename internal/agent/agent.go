@@ -245,7 +245,7 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			if ctx.Err() != nil {
 				result = "Error: interrupted by the user before this tool ran."
 			} else {
-				result = a.dispatch(tc)
+				result = a.dispatch(ctx, tc)
 			}
 			a.messages = append(a.messages, provider.Message{
 				Role:       "tool",
@@ -579,7 +579,10 @@ func cutMiddle(s string, max, tailLen int, noteFmt string) string {
 	return s[:headEnd] + fmt.Sprintf(noteFmt, tailStart-headEnd) + s[tailStart:]
 }
 
-func (a *Agent) dispatch(tc provider.ToolCall) string {
+// dispatch runs one tool call. ctx is the turn's context; passing it into
+// Tool.Run is what lets a user interrupt (Esc) kill a tool already running,
+// instead of waiting for it to finish on its own.
+func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) string {
 	if a.OnToolCall != nil {
 		a.OnToolCall(tc.Name, tc.Args)
 	}
@@ -605,7 +608,7 @@ func (a *Agent) dispatch(tc provider.ToolCall) string {
 	if !tool.Quiet {
 		a.spin("running " + tc.Name)
 	}
-	out, err := tool.Run(tc.Args)
+	out, err := tool.Run(ctx, tc.Args)
 	if !tool.Quiet {
 		a.spinStop()
 	}

@@ -236,6 +236,14 @@ flags:
 			stdin.inject(activeEsc.Pause())
 			return func() { activeEsc.Resume() }
 		}
+		// While a command owns the terminal the Esc watcher is paused, so the
+		// command's input pump detects the bare Esc itself and cancels the turn
+		// through here.
+		con.Interrupt = func() {
+			if activeCancel != nil {
+				activeCancel()
+			}
+		}
 	}
 
 	ag.OnText = func(delta string) { fmt.Print(delta) }
@@ -933,6 +941,13 @@ func reportExit(c *orchestrator.Coordinator) {
 // goroutine — must pause it before they read the terminal themselves.
 var activeEsc *escWatcher
 
+// activeCancel cancels the turn currently in flight, nil between turns. It
+// backs Console.Interrupt: while an interactive command owns the terminal the
+// Esc watcher is paused, and the command's input pump reports the bare Esc it
+// sees through this instead. Set and cleared in run(); only called from the
+// pump goroutine, which the command joins before its tool returns.
+var activeCancel context.CancelFunc
+
 func run(ag *agent.Agent, in *lineReader, input string) {
 	ctx := context.Background()
 	// Esc-to-interrupt needs the raw-mode REPL: off a tty (one-shot, piped)
@@ -942,6 +957,8 @@ func run(ag *agent.Agent, in *lineReader, input string) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
+		activeCancel = cancel
+		defer func() { activeCancel = nil }()
 		if w := startEscWatcher(cancel); w != nil {
 			activeEsc = w
 			defer func() {

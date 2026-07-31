@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -55,7 +56,7 @@ func assertReportText(t *testing.T, text string) {
 func TestReadFilePDF(t *testing.T) {
 	tool := readFile("")
 	args, _ := json.Marshal(map[string]any{"path": "testdata/report.pdf"})
-	out, err := tool.Run(string(args))
+	out, err := tool.Run(context.Background(), string(args))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +74,7 @@ func TestReadFilePDF(t *testing.T) {
 	if err := os.WriteFile(renamed, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err = tool.Run(`{"path":` + strconvQuote(renamed) + `}`)
+	out, err = tool.Run(context.Background(), `{"path":`+strconvQuote(renamed)+`}`)
 	if err != nil {
 		t.Fatal(err)
 	}
