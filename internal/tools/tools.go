@@ -727,33 +727,56 @@ var (
 	commandWaitDelay = 5 * time.Second
 )
 
+// commandTimeoutMax caps the per-call timeout argument: a model can stretch a
+// long build's deadline, not disable the runaway backstop entirely.
+const commandTimeoutMax = 10 * time.Minute
+
+// SetCommandTimeout overrides the default run_command timeout (config field
+// command_timeout / CUBCODER_COMMAND_TIMEOUT). Zero or negative is ignored,
+// so callers can pass an unset config field harmlessly. Call before building
+// registries: the tool's description quotes the default.
+func SetCommandTimeout(d time.Duration) {
+	if d > 0 {
+		commandTimeout = d
+	}
+}
+
 func runCommand(root string, con *Console) *Tool {
 	return &Tool{
-		Name:        "run_command",
-		Description: "Run a shell command in the working directory (sh -c). 120s timeout; on timeout the whole process group is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
-		Mutating:    true,
+		Name: "run_command",
+		Description: fmt.Sprintf("Run a shell command in the working directory (sh -c). Default timeout %s — override for a long build with the timeout argument (seconds, max %s); on timeout the whole process group is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
+			commandTimeout, commandTimeoutMax),
+		Mutating: true,
 		// When interactive, the command's output streams live to the terminal, so
 		// the agent's "running …" spinner would fight it for the line — suppress
 		// it. runInteractive shows its own elapsed-time line when the command goes
 		// quiet (see liveWriter), so long silent commands still signal liveness.
-		Quiet:      con != nil,
-		Parameters: obj(map[string]any{"command": str("shell command line")}, "command"),
+		Quiet: con != nil,
+		Parameters: obj(map[string]any{
+			"command": str("shell command line"),
+			"timeout": intp("timeout in seconds for this command (optional; for long builds/tests)"),
+		}, "command"),
 		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
 				Command string `json:"command"`
+				Timeout int    `json:"timeout"`
 			}
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
+			timeout := commandTimeout
+			if a.Timeout > 0 {
+				timeout = min(time.Duration(a.Timeout)*time.Second, commandTimeoutMax)
+			}
 			// Derive the command's deadline from the turn context: Esc cancels ctx,
 			// which fires cmd.Cancel and kills the whole process group, so an
 			// interrupt no longer waits out a long-running command.
-			ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			if con != nil {
-				return runInteractive(ctx, root, a.Command, con)
+				return runInteractive(ctx, root, a.Command, con, timeout)
 			}
-			return runCaptured(ctx, root, a.Command)
+			return runCaptured(ctx, root, a.Command, timeout)
 		},
 	}
 }
@@ -761,7 +784,7 @@ func runCommand(root string, con *Console) *Tool {
 // runCaptured runs the command non-interactively (stdin is /dev/null) and
 // returns its combined output. This is the default for worker agents and
 // non-tty sessions.
-func runCaptured(ctx context.Context, root, command string) (string, error) {
+func runCaptured(ctx context.Context, root, command string, timeout time.Duration) (string, error) {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = root // run in this agent's directory (its worktree)
 	// Run the command in its own process group and kill the whole group
@@ -778,17 +801,17 @@ func runCaptured(ctx context.Context, root, command string) (string, error) {
 		code = cmd.ProcessState.ExitCode()
 	}
 	_ = err
-	return commandResult(ctx, code, string(out)), nil
+	return commandResult(ctx, code, string(out), timeout), nil
 }
 
 // commandResult formats a finished command's output the way the model sees it:
 // an exit_code line, the trimmed output, and a timeout note when the deadline
-// fired.
-func commandResult(ctx context.Context, code int, out string) string {
+// fired. timeout is the deadline this run actually used (default or per-call).
+func commandResult(ctx context.Context, code int, out string, timeout time.Duration) string {
 	res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(out, "\n"))
 	switch ctx.Err() {
 	case context.DeadlineExceeded:
-		res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; for servers, start them in the background with output redirected to a file)", commandTimeout)
+		res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; raise the timeout argument for long builds, and start servers in the background with output redirected to a file)", timeout)
 	case context.Canceled:
 		res += "\n(command interrupted by the user before it finished; its process group was killed)"
 	}

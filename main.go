@@ -124,6 +124,7 @@ func main() {
 		maxTokens   = flag.Int("max-tokens", 0, "output token cap per turn (env CUBCODER_MAX_TOKENS; default 32768)")
 		ctxLimit    = flag.Int("context-limit", 0, "total context window; caps output to fit (env CUBCODER_CONTEXT_LIMIT; default per backend)")
 		maxIters    = flag.Int("max-iters", 0, "max tool-loop iterations per request (env CUBCODER_MAX_ITERS; default 150)")
+		cmdTimeout  = flag.Int("command-timeout", 0, "default run_command timeout in seconds (env CUBCODER_COMMAND_TIMEOUT; default 120)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		label       = flag.String("label", "", "label this window: set the terminal title (also /label in the REPL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
@@ -151,8 +152,10 @@ flags:
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *yes)
+	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes)
 	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
+	// Before any registry is built: the run_command description quotes the default.
+	tools.SetCommandTimeout(time.Duration(cfg.CommandTimeout) * time.Second)
 
 	// Window label: the terminal title is the highest, most persistent spot we
 	// can put text — it survives scrollback and shows in the window manager.
@@ -260,7 +263,15 @@ flags:
 		stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
 		defer activeEsc.Resume()
 		fmt.Print(preview(name, args))
-		line, _ := stdin.ReadLine(fmt.Sprintf("%sallow %s? [y/N, a=always] %s", green, name, reset))
+		line, err := stdin.ReadLine(fmt.Sprintf("%sallow %s? [y/N, a=always] %s", green, name, reset))
+		// Esc at the approval prompt denies AND interrupts the turn — a plain
+		// "n" tells the model no and lets it try something else; Esc means stop.
+		if errors.Is(err, errEsc) {
+			if activeCancel != nil {
+				activeCancel()
+			}
+			return false
+		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "a", "always":
 			cfg.AutoApprove = true // stop asking for the rest of the session
@@ -325,6 +336,9 @@ flags:
 	hot := false // tracks whether we've already warned about a near-full context
 	for {
 		line, err := stdin.ReadLine(cyan + "› " + reset)
+		if errors.Is(err, errEsc) {
+			continue // Esc at an empty prompt: nothing to interrupt, just reprompt
+		}
 		if err != nil { // EOF
 			fmt.Println()
 			reportExit(coord)
@@ -1043,6 +1057,29 @@ func (lr *lineReader) inject(b []byte) {
 	}
 }
 
+// errEsc reports that the user pressed a bare Escape at a ReadLine prompt.
+// Callers decide what it means: the REPL prompt ignores it, the tool-approval
+// prompt treats it as deny-and-interrupt, y/N prompts fall through to their
+// "no" default via the empty line.
+var errEsc = errors.New("escape pressed")
+
+// bareEsc reports whether an ESC byte just read stands alone (the Escape key)
+// rather than starting a terminal sequence. A sequence's remaining bytes
+// arrive in the same burst as the ESC, so they are almost always already in
+// the type-ahead stash or bufio's buffer; when neither has anything, wait the
+// watcher's grace period and check once more. os.Stdin carries no read
+// deadline (it isn't opened for polling), so this uses Buffered() instead of
+// the deadline probe the Esc watcher runs on its own /dev/tty descriptor —
+// the rare burst split across two kernel reads can misread as bare, which
+// costs one ignored keypress at a prompt, not data.
+func (lr *lineReader) bareEsc() bool {
+	if len(lr.pending) > 0 || lr.in.Buffered() > 0 {
+		return false
+	}
+	time.Sleep(escSeqWait)
+	return lr.in.Buffered() == 0
+}
+
 // readRune pops injected type-ahead before touching the live reader.
 func (lr *lineReader) readRune() (rune, error) {
 	if len(lr.pending) > 0 {
@@ -1129,7 +1166,14 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			return "", err
 		}
 		switch {
-		case r == 0x1b: // ESC: a paste marker or some other escape sequence
+		case r == 0x1b: // ESC: the Escape key, a paste marker, or another sequence
+			// A bare Escape returns errEsc so callers can act on it. Before this,
+			// readEscape blocked on the next byte and silently swallowed the
+			// user's following keystroke as a phantom "sequence body".
+			if lr.bareEsc() {
+				fmt.Print("\n")
+				return "", errEsc
+			}
 			switch lr.readEscape() {
 			case pasteStart:
 				paste = true

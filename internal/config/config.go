@@ -20,6 +20,11 @@ type Config struct {
 	MaxIters     int  // max tool-loop iterations per request
 	AutoApprove  bool // skip permission prompts for writes/commands
 
+	// CommandTimeout is the default run_command timeout in seconds; 0 keeps the
+	// tools package's built-in default (120s). The model can raise it per call
+	// with the tool's timeout argument, up to the tools package's cap.
+	CommandTimeout int
+
 	// Claude (Anthropic) backend — used when the model name starts with "claude".
 	AnthropicKey     string
 	AnthropicBaseURL string
@@ -55,6 +60,7 @@ type FileConfig struct {
 	MaxTokens        int    `json:"max_tokens,omitempty"`
 	ContextLimit     int    `json:"context_limit,omitempty"`
 	MaxIters         int    `json:"max_iters,omitempty"`
+	CommandTimeout   int    `json:"command_timeout,omitempty"`
 	AnthropicKey     string `json:"anthropic_api_key,omitempty"`
 	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
 	SearchURL        string `json:"search_url,omitempty"`
@@ -131,7 +137,7 @@ func (fc *FileConfig) SetField(name, value string) error {
 		fc.AnthropicBaseURL = value
 	case "search_url":
 		fc.SearchURL = value
-	case "max_tokens", "context_limit", "max_iters":
+	case "max_tokens", "context_limit", "max_iters", "command_timeout":
 		n, err := strconv.Atoi(value)
 		if err != nil {
 			return fmt.Errorf("%s must be an integer: %w", name, err)
@@ -143,9 +149,11 @@ func (fc *FileConfig) SetField(name, value string) error {
 			fc.ContextLimit = n
 		case "max_iters":
 			fc.MaxIters = n
+		case "command_timeout":
+			fc.CommandTimeout = n
 		}
 	default:
-		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, max_tokens, context_limit, max_iters)", name)
+		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, max_tokens, context_limit, max_iters, command_timeout)", name)
 	}
 	return nil
 }
@@ -156,7 +164,7 @@ func loadFile() FileConfig {
 }
 
 // Load resolves config: explicit args > CUBCODER_* env > config file > defaults.
-func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, maxIters int, autoApprove bool) Config {
+func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, maxIters, commandTimeout int, autoApprove bool) Config {
 	fc := loadFile()
 	return Config{
 		BaseURL:          firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), fc.BaseURL, DefaultBaseURL),
@@ -165,6 +173,7 @@ func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, 
 		MaxTokens:        firstPositive(maxTokens, atoi(os.Getenv("CUBCODER_MAX_TOKENS")), fc.MaxTokens, DefaultMaxTokens),
 		ContextLimit:     firstPositive(contextLimit, atoi(os.Getenv("CUBCODER_CONTEXT_LIMIT")), fc.ContextLimit), // 0 ⇒ backend default
 		MaxIters:         firstPositive(maxIters, atoi(os.Getenv("CUBCODER_MAX_ITERS")), fc.MaxIters, DefaultMaxIters),
+		CommandTimeout:   firstPositive(commandTimeout, atoi(os.Getenv("CUBCODER_COMMAND_TIMEOUT")), fc.CommandTimeout), // 0 ⇒ tools default
 		AutoApprove:      autoApprove,
 		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), fc.AnthropicKey),
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),

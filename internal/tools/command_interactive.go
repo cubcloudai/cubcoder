@@ -33,7 +33,7 @@ import (
 // output, answers it from the session cache when one is remembered, and
 // otherwise captures what the user types so the password can be offered for
 // remembering once the command succeeds.
-func runInteractive(ctx context.Context, root, command string, con *Console) (string, error) {
+func runInteractive(ctx context.Context, root, command string, con *Console, timeout time.Duration) (string, error) {
 	// A fresh handle on the controlling terminal for input. Opening /dev/tty
 	// (rather than reusing os.Stdin) gives us a descriptor we fully own: we can
 	// unblock and close it the instant the command exits, so the input pump never
@@ -45,7 +45,7 @@ func runInteractive(ctx context.Context, root, command string, con *Console) (st
 	// <-inDone wait below would hang the whole REPL after the command finishes.
 	tin, err := os.OpenFile("/dev/tty", os.O_RDWR|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return runCaptured(ctx, root, command)
+		return runCaptured(ctx, root, command, timeout)
 	}
 	if con.SuspendInput != nil {
 		resume := con.SuspendInput()
@@ -62,7 +62,7 @@ func runInteractive(ctx context.Context, root, command string, con *Console) (st
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		tin.Close()
-		return runCaptured(ctx, root, command)
+		return runCaptured(ctx, root, command, timeout)
 	}
 	_ = pty.InheritSize(ptmx, tin) // size the pty to the real terminal
 
@@ -103,7 +103,7 @@ func runInteractive(ctx context.Context, root, command string, con *Console) (st
 	}
 	_ = err
 	watch.finish(code)
-	return commandResult(ctx, code, buf.String()), nil
+	return commandResult(ctx, code, buf.String(), timeout), nil
 }
 
 // liveSilentAfter is how long an interactive command may go without output
@@ -249,17 +249,27 @@ const inputEscSeqWait = 75 * time.Millisecond
 // is not forwarded: it calls interrupt (the turn's cancel) instead, so Esc
 // keeps meaning "stop the turn" while an interactive command owns the
 // terminal. Escape sequences (arrow keys, function keys) pass through intact.
+// This deliberately includes mid password entry at a sudo/ssh prompt — Esc
+// there kills the command and the turn, it does not reach the prompt (which
+// would have ignored it anyway).
 func (w *sudoWatch) pumpInput(dst io.Writer, src *os.File, interrupt func()) {
 	buf := make([]byte, 1024)
 	for {
 		_ = src.SetReadDeadline(time.Time{}) // block until a key, Close, or a probe below
 		n, err := src.Read(buf)
+		// A fast double-tap can coalesce into one ESC ESC read (the watcher is
+		// immune — it reads a byte at a time). All-ESC chunks are a human.
+		if interrupt != nil && n > 1 && bytes.Count(buf[:n], []byte{0x1b}) == n {
+			interrupt()
+			continue
+		}
 		if n == 1 && buf[0] == 0x1b && interrupt != nil {
 			// Bare Escape, or the first byte of a key sequence? Wait briefly for
-			// a continuation; silence means the human pressed Esc.
+			// a continuation; silence means the human pressed Esc. A second ESC
+			// inside the window is a double-tap — same intent, not a sequence.
 			_ = src.SetReadDeadline(time.Now().Add(inputEscSeqWait))
 			m, err2 := src.Read(buf[1:])
-			if m == 0 && errors.Is(err2, os.ErrDeadlineExceeded) {
+			if (m == 0 && errors.Is(err2, os.ErrDeadlineExceeded)) || (m > 0 && buf[1] == 0x1b) {
 				interrupt()
 				continue
 			}

@@ -41,6 +41,31 @@ func TestRunCommandReturnsDespiteBackgroundPipeHolder(t *testing.T) {
 	}
 }
 
+// A per-call timeout argument must override the default for that one command,
+// and the timeout note must quote the deadline actually used.
+func TestRunCommandPerCallTimeout(t *testing.T) {
+	savedT, savedW := commandTimeout, commandWaitDelay
+	commandTimeout, commandWaitDelay = 30*time.Second, 300*time.Millisecond
+	t.Cleanup(func() { commandTimeout, commandWaitDelay = savedT, savedW })
+
+	tool := runCommand("", nil)
+	start := time.Now()
+	out, err := tool.Run(context.Background(), `{"command": "sleep 30 && echo unreachable", "timeout": 1}`)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("run_command errored: %v", err)
+	}
+	if took > 5*time.Second {
+		t.Fatalf("per-call timeout took %v to enforce; want ~1s", took)
+	}
+	if !strings.Contains(out, "timed out after 1s") {
+		t.Fatalf("timeout note must quote the per-call deadline; got %q", out)
+	}
+	if strings.Contains(out, "unreachable") {
+		t.Fatalf("command continued past the per-call timeout; got %q", out)
+	}
+}
+
 // Cancelling the turn context (the user's Esc) must kill a running command
 // promptly and say so in the result — before this, a command ran to completion
 // (or its 120s timeout) after an interrupt.

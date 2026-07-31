@@ -91,6 +91,13 @@ func (w *escWatcher) loop() {
 			w.cancel()
 			continue
 		}
+		// A second ESC inside the window is a human double-tapping the key —
+		// no terminal sequence starts ESC ESC. Without this, an impatient
+		// double-press would read as a sequence and be dropped entirely.
+		if buf[0] == 0x1b {
+			w.cancel()
+			continue
+		}
 		// A continuation arrived: this is an escape sequence (arrow key, paste
 		// marker, …), not a cancel. Drain the rest of the burst and drop it —
 		// replaying half a sequence into the next prompt would type garbage.
