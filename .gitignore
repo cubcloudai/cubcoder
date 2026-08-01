@@ -5,3 +5,4 @@
 !/dist/cubcoder-linux-arm64
 !/dist/cubcoder-darwin-arm64
 !/dist/cubcoder-darwin-amd64
+!/dist/SHA256SUMS.txt
