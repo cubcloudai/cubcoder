@@ -98,15 +98,15 @@ echo "Checksum OK"
 # Remove any stale copy that shadows DEST earlier in PATH
 rm -f "$HOME/.local/bin/cubcoder"
 
-# Install, using sudo only when we can't write the destination ourselves.
+# Install, using sudo only when we can't do it ourselves.
 # /usr/local/bin may not exist on a fresh Apple Silicon mac.
 DESTDIR="$(dirname "$DEST")"
+if [ ! -d "$DESTDIR" ]; then
+  mkdir -p "$DESTDIR" 2>/dev/null || sudo mkdir -p "$DESTDIR"
+fi
 if [ -w "$DESTDIR" ]; then
   install -m 0755 "$TMP" "$DEST"
-elif [ -d "$DESTDIR" ]; then
-  sudo install -m 0755 "$TMP" "$DEST"
 else
-  sudo mkdir -p "$DESTDIR"
   sudo install -m 0755 "$TMP" "$DEST"
 fi
 
