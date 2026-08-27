@@ -3,6 +3,32 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.18] - 2026-08-26
+
+### Added
+- Session persistence and resume. Every completed turn is written to
+  `~/.cubcoder/sessions/<id>.json` (mode 0600, atomic write, newest 100 kept),
+  so a conversation survives exit, a gateway hiccup, or a closed laptop.
+  `cubcoder -continue` resumes the latest session started in the current
+  directory, `-resume <id>` (unique prefix accepted) resumes any session,
+  `cubcoder sessions` / `/sessions` list them, and `/resume [id]` switches
+  mid-REPL, saving the session being left. `/reset` starts a new session id.
+  A resumed session runs under the current system prompt so a changed
+  agents.md applies, warns when recorded in another directory, and re-anchors
+  token accounting from the server on its first request. `-no-save` /
+  `CUBCODER_NO_SAVE=1` keeps a session off disk; `CUBCODER_SESSIONS` relocates
+  the directory. `/status` shows the session id. Worker agents are not saved.
+- Image input. `read_file` on a PNG, JPEG, GIF, or WebP (detected by magic
+  bytes, up to 5 MiB) returns the picture as image content the model can see,
+  with a one-line description (format, dimensions, size) as the text result;
+  `/attach` and `-attach` accept images the same way, fenced in the message as
+  numbered attachments. The OpenAI wire format carries user images as
+  multimodal parts and delivers tool-result images in one user message right
+  after that turn's tool results (the tool role is string-only); the
+  Anthropic format puts them inside the tool_result block. Images count 1600
+  tokens each in the estimator, and stale-read eviction drops superseded image
+  bytes so screenshots don't accumulate in context.
+
 ## [0.1.15] - 2026-07-29
 
 ### Added

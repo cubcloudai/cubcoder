@@ -36,6 +36,9 @@ func ExtractDocument(path string) (string, error) {
 	if isPDF(data) {
 		return extractPDFText(path)
 	}
+	if isImage(data) {
+		return "", fmt.Errorf("%s is an image — attach it with /attach and it rides your next message as a picture, or ask the model to read_file it", path)
+	}
 	// Office documents (docx/xlsx/pptx/odt) are zip archives; naming them beats
 	// a generic "binary" error.
 	if bytes.HasPrefix(data, []byte("PK\x03\x04")) {

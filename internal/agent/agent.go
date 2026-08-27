@@ -58,11 +58,20 @@ type Agent struct {
 type Attachment struct {
 	Name    string
 	Content string
+	// Image is set for a picture attachment (screenshot, diagram); Content then
+	// holds a one-line description that stands in for it in the text.
+	Image *provider.Image
 }
 
 // Attach stages a document to be included with the next user turn.
 func (a *Agent) Attach(name, content string) {
 	a.attachments = append(a.attachments, Attachment{Name: name, Content: content})
+}
+
+// AttachImage stages a picture to ride the next user turn as image content.
+// desc is a short description (format, dimensions) shown in the text.
+func (a *Agent) AttachImage(name, desc string, img provider.Image) {
+	a.attachments = append(a.attachments, Attachment{Name: name, Content: desc, Image: &img})
 }
 
 // Attachments returns the staged documents not yet sent.
@@ -77,18 +86,24 @@ func (a *Agent) ClearAttachments() { a.attachments = nil }
 // clears the staging area. Each document is fenced with named markers so the
 // model can tell where one ends, the next begins, and the actual request
 // starts — and can cite documents by name.
-func (a *Agent) consumeAttachments(input string) string {
+func (a *Agent) consumeAttachments(input string) (string, []provider.Image) {
 	if len(a.attachments) == 0 {
-		return input
+		return input, nil
 	}
 	var b strings.Builder
+	var images []provider.Image
 	for _, at := range a.attachments {
+		if at.Image != nil {
+			images = append(images, *at.Image)
+			fmt.Fprintf(&b, "--- attached image %d: %s (%s) ---\n\n", len(images), at.Name, at.Content)
+			continue
+		}
 		fmt.Fprintf(&b, "--- attached document: %s ---\n%s\n--- end of document: %s ---\n\n",
 			at.Name, strings.TrimRight(at.Content, "\n"), at.Name)
 	}
 	b.WriteString(input)
 	a.attachments = nil
-	return b.String()
+	return b.String(), images
 }
 
 // Spinner is an in-place progress indicator. Implementations live in the UI.
@@ -124,6 +139,25 @@ func NewWithSystem(p provider.Provider, t *tools.Registry, system string) *Agent
 	}
 }
 
+// Messages returns a copy of the conversation, system prompt included. It is
+// the unit of session persistence.
+func (a *Agent) Messages() []provider.Message {
+	return append([]provider.Message(nil), a.messages...)
+}
+
+// Restore replaces the conversation with a saved one. The saved system prompt
+// is dropped in favor of the agent's current one, so a changed agents.md (or a
+// newer cubcoder) applies to the resumed session. Token accounting starts
+// over: the first request re-anchors it from the server's reading.
+func (a *Agent) Restore(msgs []provider.Message) {
+	rest := msgs
+	if len(rest) > 0 && rest[0].Role == "system" {
+		rest = rest[1:]
+	}
+	a.messages = append([]provider.Message{{Role: "system", Content: a.systemPrompt}}, rest...)
+	a.usageCovers = 0
+}
+
 // Reset clears the conversation back to a fresh system prompt.
 func (a *Agent) Reset() {
 	a.messages = []provider.Message{{Role: "system", Content: a.systemPrompt}}
@@ -152,6 +186,9 @@ func (a *Agent) ContextUsage() (used, window int) {
 	// turn; count them so /status and the headroom warning see what's coming.
 	for _, at := range a.attachments {
 		used += provider.EstimateInputTokens([]provider.Message{{Role: "user", Content: at.Content}}, nil)
+		if at.Image != nil {
+			used += provider.ImageTokenEstimate
+		}
 	}
 	return used, a.Provider.ContextWindow()
 }
@@ -162,7 +199,8 @@ func (a *Agent) MessageCount() int { return len(a.messages) }
 
 // Run sends one user turn and drives the tool loop to a final answer.
 func (a *Agent) Run(ctx context.Context, userInput string) error {
-	a.messages = append(a.messages, provider.Message{Role: "user", Content: a.consumeAttachments(userInput)})
+	text, images := a.consumeAttachments(userInput)
+	a.messages = append(a.messages, provider.Message{Role: "user", Content: text, Images: images})
 	schemas := a.Tools.Schemas()
 
 	for i := 0; i < a.MaxIters; i++ {
@@ -242,16 +280,18 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			// answer every recorded call: a tool_call left without a result
 			// makes the gateway reject the whole conversation next turn.
 			var result string
+			var images []provider.Image
 			if ctx.Err() != nil {
 				result = "Error: interrupted by the user before this tool ran."
 			} else {
-				result = a.dispatch(ctx, tc)
+				result, images = a.dispatch(ctx, tc)
 			}
 			a.messages = append(a.messages, provider.Message{
 				Role:       "tool",
 				Content:    result,
 				ToolCallID: tc.ID,
 				Name:       tc.Name,
+				Images:     images,
 			})
 		}
 		if err := ctx.Err(); err != nil {
@@ -522,7 +562,7 @@ func (a *Agent) evictStaleReads() (elided int) {
 				}
 			}
 		}
-		if m.Role != "tool" || m.Name != "read_file" || len(m.Content) < evictStubMin {
+		if m.Role != "tool" || m.Name != "read_file" || (len(m.Content) < evictStubMin && len(m.Images) == 0) {
 			continue
 		}
 		ra, ok := calls[m.ToolCallID]
@@ -531,6 +571,7 @@ func (a *Agent) evictStaleReads() (elided int) {
 		}
 		if seen[ra] || written[ra.Path] {
 			m.Content = fmt.Sprintf("[superseded: this read of %s was replaced by a newer read or write later in the session; call read_file again if the content matters]", ra.Path)
+			m.Images = nil
 			elided++
 			continue
 		}
@@ -582,13 +623,13 @@ func cutMiddle(s string, max, tailLen int, noteFmt string) string {
 // dispatch runs one tool call. ctx is the turn's context; passing it into
 // Tool.Run is what lets a user interrupt (Esc) kill a tool already running,
 // instead of waiting for it to finish on its own.
-func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) string {
+func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []provider.Image) {
 	if a.OnToolCall != nil {
 		a.OnToolCall(tc.Name, tc.Args)
 	}
 	tool, ok := a.Tools.Get(tc.Name)
 	if !ok {
-		return fmt.Sprintf("Error: unknown tool %q", tc.Name)
+		return fmt.Sprintf("Error: unknown tool %q", tc.Name), nil
 	}
 	// Validate arguments before prompting or running: a weaker local model often
 	// omits a required field. Hand it a specific correction instead of running
@@ -598,26 +639,33 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) string {
 		if a.OnToolResult != nil {
 			a.OnToolResult(tc.Name, out)
 		}
-		return out
+		return out, nil
 	}
 	if tool.Mutating && a.Confirm != nil && !a.Confirm(tc.Name, tc.Args) {
-		return "Error: the user denied permission to run this tool."
+		return "Error: the user denied permission to run this tool.", nil
 	}
 	// Quiet tools (e.g. wait_for_agents) render their own live progress, so the
 	// spinner would fight them for the terminal line — leave it off for those.
 	if !tool.Quiet {
 		a.spin("running " + tc.Name)
 	}
-	out, err := tool.Run(ctx, tc.Args)
+	var out string
+	var images []provider.Image
+	var err error
+	if tool.RunRich != nil {
+		out, images, err = tool.RunRich(ctx, tc.Args)
+	} else {
+		out, err = tool.Run(ctx, tc.Args)
+	}
 	if !tool.Quiet {
 		a.spinStop()
 	}
 	if err != nil {
-		out = "Error: " + err.Error()
+		out, images = "Error: "+err.Error(), nil
 	}
 	out = capToolResult(out) // what the model sees is what the display shows
 	if a.OnToolResult != nil {
 		a.OnToolResult(tc.Name, out)
 	}
-	return out
+	return out, images
 }

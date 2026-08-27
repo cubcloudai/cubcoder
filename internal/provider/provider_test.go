@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -291,5 +292,94 @@ func TestAnthropicParseStreamUsage(t *testing.T) {
 	}
 	if resp.Usage.OutputTokens != 42 {
 		t.Errorf("output tokens = %d, want 42", resp.Usage.OutputTokens)
+	}
+}
+
+// Images on a tool message can't ride the OpenAI tool role (string content
+// only); they must follow that turn's tool results as one user message, before
+// the next assistant turn.
+func TestOpenAIImagesFollowToolResults(t *testing.T) {
+	var got oaiRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	o := &OpenAI{BaseURL: srv.URL, Model: "m", HTTP: srv.Client(), MaxTokens: 100}
+	img := Image{MediaType: "image/png", Data: "QUJD"}
+	_, err := o.Chat(context.Background(), []Message{
+		{Role: "user", Content: "look", Images: []Image{img}},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Name: "read_file", Args: "{}"}, {ID: "2", Name: "read_file", Args: "{}"}}},
+		{Role: "tool", ToolCallID: "1", Name: "read_file", Content: "[image a]", Images: []Image{img}},
+		{Role: "tool", ToolCallID: "2", Name: "read_file", Content: "[image b]", Images: []Image{img}},
+		{Role: "assistant", Content: "seen"},
+		{Role: "user", Content: "next"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := []string{}
+	for _, m := range got.Messages {
+		roles = append(roles, m.Role)
+	}
+	want := []string{"user", "assistant", "tool", "tool", "user", "assistant", "user"}
+	if strings.Join(roles, ",") != strings.Join(want, ",") {
+		t.Fatalf("roles = %v, want %v", roles, want)
+	}
+	// Tool content stays a string; the synthetic user message carries 2 images.
+	if _, ok := got.Messages[2].Content.(string); !ok {
+		t.Errorf("tool content should be a string, got %T", got.Messages[2].Content)
+	}
+	parts, ok := got.Messages[4].Content.([]any)
+	if !ok || len(parts) != 3 {
+		t.Fatalf("image user message content = %#v", got.Messages[4].Content)
+	}
+	if p := parts[1].(map[string]any); p["type"] != "image_url" || !strings.HasPrefix(p["image_url"].(map[string]any)["url"].(string), "data:image/png;base64,QUJD") {
+		t.Errorf("bad image part: %#v", parts[1])
+	}
+	// The first user message is multimodal, the last is a plain string.
+	if _, ok := got.Messages[0].Content.([]any); !ok {
+		t.Errorf("user-with-image content should be parts, got %T", got.Messages[0].Content)
+	}
+	if got.Messages[6].Content != "next" {
+		t.Errorf("plain user content = %#v", got.Messages[6].Content)
+	}
+}
+
+// The Anthropic format carries an image inside the tool_result block itself.
+func TestAnthropicImageInToolResult(t *testing.T) {
+	var got antRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+	a := &Anthropic{BaseURL: srv.URL, Model: "m", HTTP: srv.Client(), MaxTokens: 100}
+	img := Image{MediaType: "image/png", Data: "QUJD"}
+	_, err := a.Chat(context.Background(), []Message{
+		{Role: "user", Content: "look", Images: []Image{img}},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Name: "read_file", Args: "{}"}}},
+		{Role: "tool", ToolCallID: "1", Name: "read_file", Content: "[image]", Images: []Image{img}},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 3 {
+		t.Fatalf("messages = %d", len(got.Messages))
+	}
+	if b := got.Messages[0].Content; len(b) != 2 || b[1].Type != "image" || b[1].Source.Data != "QUJD" {
+		t.Errorf("user blocks = %+v", b)
+	}
+	tr := got.Messages[2].Content[0]
+	inner, ok := tr.Content.([]any)
+	if tr.Type != "tool_result" || !ok || len(inner) != 2 {
+		t.Fatalf("tool_result content = %#v", tr.Content)
+	}
+	if inner[1].(map[string]any)["type"] != "image" {
+		t.Errorf("second inner block = %#v", inner[1])
 	}
 }

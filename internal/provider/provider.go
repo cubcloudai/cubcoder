@@ -18,19 +18,36 @@ import (
 )
 
 // Message is a provider-agnostic chat message.
+// JSON tags are the on-disk session format (~/.cubcoder/sessions); keep them
+// stable so old sessions keep loading.
 type Message struct {
-	Role       string     // "system" | "user" | "assistant" | "tool"
-	Content    string     // text content (may be empty when ToolCalls is set)
-	ToolCalls  []ToolCall // assistant-issued tool calls
-	ToolCallID string     // set on a "tool" message: which call it answers
-	Name       string     // set on a "tool" message: the tool name
+	Role       string     `json:"role"`                   // "system" | "user" | "assistant" | "tool"
+	Content    string     `json:"content"`                // text content (may be empty when ToolCalls is set)
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`   // assistant-issued tool calls
+	ToolCallID string     `json:"tool_call_id,omitempty"` // set on a "tool" message: which call it answers
+	Name       string     `json:"name,omitempty"`         // set on a "tool" message: the tool name
+	// Images ride alongside the text on "user" and "tool" messages (an attached
+	// screenshot; a read_file of a PNG). Each backend maps them to its own
+	// image block form.
+	Images []Image `json:"images,omitempty"`
 }
+
+// Image is one inline image: a supported media type and its base64 payload.
+type Image struct {
+	MediaType string `json:"media_type"` // image/png, image/jpeg, image/gif, image/webp
+	Data      string `json:"data"`       // standard base64, no data: prefix
+}
+
+// ImageTokenEstimate is the input cost charged per image by the estimator. It
+// matches a full-size (~1.15 MP) image on the Anthropic scale (w*h/750) and
+// is in the same range for vision-capable local models.
+const ImageTokenEstimate = 1600
 
 // ToolCall is a model request to run a tool.
 type ToolCall struct {
-	ID   string // provider call id (echoed back on the tool result)
-	Name string
-	Args string // raw JSON arguments
+	ID   string `json:"id"` // provider call id (echoed back on the tool result)
+	Name string `json:"name"`
+	Args string `json:"args"` // raw JSON arguments
 }
 
 // ToolSchema describes a tool to the model (JSON Schema parameters).
@@ -82,12 +99,13 @@ const (
 // structural overhead. It overestimates on purpose; exact accounting would need
 // the model's own tokenizer.
 func EstimateInputTokens(messages []Message, tools []ToolSchema) int {
-	chars := 0
+	chars, images := 0, 0
 	for _, m := range messages {
 		chars += len(m.Role) + len(m.Content) + len(m.Name) + len(m.ToolCallID)
 		for _, tc := range m.ToolCalls {
 			chars += len(tc.ID) + len(tc.Name) + len(tc.Args)
 		}
+		images += len(m.Images)
 	}
 	for _, t := range tools {
 		chars += len(t.Name) + len(t.Description)
@@ -95,7 +113,7 @@ func EstimateInputTokens(messages []Message, tools []ToolSchema) int {
 			chars += len(b)
 		}
 	}
-	return chars/estCharsPerToken + len(messages)*estPerMessage
+	return chars/estCharsPerToken + len(messages)*estPerMessage + images*ImageTokenEstimate
 }
 
 // CapOutputTokens returns how many output tokens to request: the configured

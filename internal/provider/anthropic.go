@@ -49,12 +49,28 @@ type antCache struct {
 type antBlock struct {
 	Type         string          `json:"type"`
 	Text         string          `json:"text,omitempty"`
-	ID           string          `json:"id,omitempty"`         // tool_use
-	Name         string          `json:"name,omitempty"`       // tool_use
-	Input        json.RawMessage `json:"input,omitempty"`      // tool_use
+	ID           string          `json:"id,omitempty"`          // tool_use
+	Name         string          `json:"name,omitempty"`        // tool_use
+	Input        json.RawMessage `json:"input,omitempty"`       // tool_use
 	ToolUseID    string          `json:"tool_use_id,omitempty"` // tool_result
-	Content      string          `json:"content,omitempty"`    // tool_result (string form)
+	Content      any             `json:"content,omitempty"`     // tool_result: string, or []antBlock when it carries images
+	Source       *antSource      `json:"source,omitempty"`      // image
 	CacheControl *antCache       `json:"cache_control,omitempty"`
+}
+
+type antSource struct {
+	Type      string `json:"type"` // "base64"
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+// antImageBlocks renders images as image content blocks.
+func antImageBlocks(images []Image) []antBlock {
+	var out []antBlock
+	for _, im := range images {
+		out = append(out, antBlock{Type: "image", Source: &antSource{Type: "base64", MediaType: im.MediaType, Data: im.Data}})
+	}
+	return out
 }
 
 type antMessage struct {
@@ -113,7 +129,12 @@ func (a *Anthropic) Chat(ctx context.Context, messages []Message, tools []ToolSc
 		case "system":
 			continue
 		case "user":
-			req.Messages = append(req.Messages, antMessage{Role: "user", Content: []antBlock{{Type: "text", Text: m.Content}}})
+			blocks := []antBlock{}
+			if m.Content != "" || len(m.Images) == 0 {
+				blocks = append(blocks, antBlock{Type: "text", Text: m.Content})
+			}
+			blocks = append(blocks, antImageBlocks(m.Images)...)
+			req.Messages = append(req.Messages, antMessage{Role: "user", Content: blocks})
 			lastToolResult = false
 		case "assistant":
 			var blocks []antBlock
@@ -135,6 +156,15 @@ func (a *Anthropic) Chat(ctx context.Context, messages []Message, tools []ToolSc
 			lastToolResult = false
 		case "tool":
 			trb := antBlock{Type: "tool_result", ToolUseID: m.ToolCallID, Content: m.Content}
+			if len(m.Images) > 0 {
+				// tool_result content may itself be a block list, so the image
+				// travels inside the result it belongs to.
+				inner := []antBlock{}
+				if m.Content != "" {
+					inner = append(inner, antBlock{Type: "text", Text: m.Content})
+				}
+				trb.Content = append(inner, antImageBlocks(m.Images)...)
+			}
 			if lastToolResult && len(req.Messages) > 0 {
 				last := &req.Messages[len(req.Messages)-1]
 				last.Content = append(last.Content, trb)

@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +25,7 @@ import (
 	"cubcoder/internal/config"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
+	"cubcoder/internal/session"
 	"cubcoder/internal/tools"
 )
 
@@ -113,6 +114,12 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "sessions":
+			if err := printSessions(""); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+				os.Exit(1)
+			}
+			return
 		}
 	}
 
@@ -127,10 +134,13 @@ func main() {
 		cmdTimeout  = flag.Int("command-timeout", 0, "default run_command timeout in seconds (env CUBCODER_COMMAND_TIMEOUT; default 120)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		label       = flag.String("label", "", "label this window: set the terminal title (also /label in the REPL)")
+		contFlag    = flag.Bool("continue", false, "resume the most recent session started in this directory")
+		resumeID    = flag.String("resume", "", "resume a saved session by id (or unique prefix; see `cubcoder sessions`)")
+		noSave      = flag.Bool("no-save", false, "don't save this session to ~/.cubcoder/sessions (env CUBCODER_NO_SAVE=1)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	var attachPaths stringList
-	flag.Var(&attachPaths, "attach", "attach a document (text or PDF) to the first prompt; repeatable (also /attach in the REPL)")
+	flag.Var(&attachPaths, "attach", "attach a document (text, PDF, or image) to the first prompt; repeatable (also /attach in the REPL)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `cubcoder — local coding agent
 
@@ -140,6 +150,7 @@ usage:
   cubcoder config set <k> <v>    set one config field
   cubcoder config show           print the saved config (keys masked)
   cubcoder config path           print the config file location
+  cubcoder sessions              list saved sessions (resume with -continue or -resume <id>)
 
 flags:
 `)
@@ -299,6 +310,41 @@ flags:
 	}
 	preflight(p)
 
+	// Session persistence: every completed turn is written to
+	// ~/.cubcoder/sessions/<id>.json so the conversation survives exit and can
+	// be picked up with -continue / -resume. Worker agents are not persisted;
+	// their work lives on their branches.
+	saving := !*noSave && os.Getenv("CUBCODER_NO_SAVE") == ""
+	sess := session.New(cwd, cfg.Model)
+	if *contFlag || *resumeID != "" {
+		var loaded *session.Session
+		if *resumeID != "" {
+			loaded, err = session.Load(*resumeID)
+		} else {
+			loaded, err = session.Latest(cwd)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+			os.Exit(1)
+		}
+		ag.Restore(loaded.Messages)
+		sess = loaded
+		if loaded.Cwd != cwd {
+			fmt.Fprintf(os.Stderr, "%swarning: session %s was recorded in %s; relative paths in it may not match this directory%s\n", yellow, loaded.ID, loaded.Cwd, reset)
+		}
+		fmt.Printf("%sresumed session %s — %s (%d messages, last active %s)%s\n", dim, loaded.ID, loaded.Title, len(loaded.Messages)-1, ago(loaded.Updated), reset)
+	}
+	persist := func() {
+		if !saving {
+			return
+		}
+		sess.Model = cfg.Model
+		sess.Messages = ag.Messages()
+		if err := sess.Save(); err != nil {
+			fmt.Fprintf(os.Stderr, "%swarning: session not saved: %v%s\n", yellow, err, reset)
+		}
+	}
+
 	// Documents attached at launch ride the first prompt. A failed attach exits:
 	// running the prompt without a document the user explicitly asked for would
 	// silently answer from the wrong context, worst in scripted one-shot runs.
@@ -312,6 +358,7 @@ flags:
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
 		run(ag, stdin, strings.Join(args, " "))
+		persist()
 		reportExit(coord)
 		return
 	}
@@ -352,8 +399,34 @@ flags:
 			reportExit(coord)
 			return
 		case line == "/reset":
+			// The old session stays on disk as it was; a fresh id starts here so
+			// -continue picks up whichever was active last.
 			ag.Reset()
-			fmt.Println(dim + "(conversation reset)" + reset)
+			sess = session.New(cwd, cfg.Model)
+			fmt.Println(dim + "(conversation reset — new session " + sess.ID + ")" + reset)
+			continue
+		case line == "/sessions":
+			if err := printSessions(cwd); err != nil {
+				fmt.Printf("%s%v%s\n", red, err, reset)
+			}
+			continue
+		case strings.HasPrefix(line, "/resume"):
+			id := strings.TrimSpace(strings.TrimPrefix(line, "/resume"))
+			var loaded *session.Session
+			var err error
+			if id == "" {
+				loaded, err = session.Latest(cwd)
+			} else {
+				loaded, err = session.Load(id)
+			}
+			if err != nil {
+				fmt.Printf("%s%v%s\n", red, err, reset)
+				continue
+			}
+			persist() // don't lose the conversation we're leaving
+			ag.Restore(loaded.Messages)
+			sess = loaded
+			fmt.Printf("%sresumed session %s — %s (%d messages, last active %s)%s\n", dim, loaded.ID, loaded.Title, len(loaded.Messages)-1, ago(loaded.Updated), reset)
 			continue
 		case line == "/compact":
 			if ag.MessageCount() <= 1 {
@@ -363,6 +436,7 @@ flags:
 			before, after := ag.Compact(context.Background())
 			if after < before {
 				fmt.Printf("%scompacted: ~%s → ~%s tokens%s\n", dim, commas(before), commas(after), reset)
+				persist()
 			} else {
 				fmt.Println(dim + "nothing to compact (history is already recent work)" + reset)
 			}
@@ -505,13 +579,65 @@ flags:
 			continue
 		case line == "/status":
 			printStatus(ag, cfg, coord)
+			if saving {
+				fmt.Printf("%ssession  %s%s\n", dim, sess.ID, reset)
+			} else {
+				fmt.Printf("%ssession  not saved (-no-save)%s\n", dim, reset)
+			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, and workers\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text or PDF) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, session id, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
 		run(ag, stdin, line)
+		persist()
 		hot = warnHeadroom(ag, hot)
+	}
+}
+
+// printSessions lists saved sessions, newest first. Sessions from cwd (when
+// given) are marked so the one -continue would pick is obvious.
+func printSessions(cwd string) error {
+	metas, err := session.List()
+	if err != nil {
+		return err
+	}
+	if len(metas) == 0 {
+		fmt.Println(dim + "no saved sessions yet" + reset)
+		return nil
+	}
+	for _, m := range metas {
+		mark := "  "
+		if cwd != "" && m.Cwd == cwd {
+			mark = cyan + "* " + reset
+		}
+		title := m.Title
+		if title == "" {
+			title = "(untitled)"
+		}
+		fmt.Printf("%s%s  %s%-9s %3d msgs  %s%s\n", mark, m.ID, dim, ago(m.Updated), m.Messages, m.Cwd, reset)
+		fmt.Printf("    %s\n", title)
+	}
+	if cwd != "" {
+		fmt.Println(dim + "* = this directory; /resume <id> to load one, /resume for the latest here" + reset)
+	} else {
+		fmt.Println(dim + "resume with: cubcoder -resume <id>   (or -continue for the latest in the current directory)" + reset)
+	}
+	return nil
+}
+
+// ago renders a time as a coarse relative age.
+func ago(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
 }
 
@@ -788,6 +914,15 @@ const attachLimitFraction = 0.6
 func attachDoc(ag *agent.Agent, path string, confirm func(prompt string) bool) error {
 	full := expandHome(path)
 	name := filepath.Base(full)
+	if tools.IsImageFile(full) {
+		img, desc, err := tools.LoadImageFile(full)
+		if err != nil {
+			return err
+		}
+		ag.AttachImage(name, desc, img)
+		fmt.Printf("%sattached image %s (%s) — included with your next message%s\n", dim, name, desc, reset)
+		return nil
+	}
 	text, err := tools.ExtractDocument(full)
 	if err != nil {
 		return err

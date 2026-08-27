@@ -27,7 +27,7 @@ func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 		BaseURL:      strings.TrimRight(baseURL, "/"),
 		APIKey:       apiKey,
 		Model:        model,
-		MaxTokens:    8192,  // output ceiling; leaves room for input/history and CapOutputTokens shrinks it further as the convo fills
+		MaxTokens:    8192,   // output ceiling; leaves room for input/history and CapOutputTokens shrinks it further as the convo fills
 		ContextLimit: 262144, // total window the LiteLLM gateway serves (vLLM --max-model-len); override with -context-limit if the gateway is reconfigured
 		HTTP:         &http.Client{Timeout: 300 * time.Second},
 	}
@@ -89,11 +89,40 @@ type oaiToolCall struct {
 }
 
 type oaiMessage struct {
-	Role       string        `json:"role"`
-	Content    string        `json:"content"`
+	Role string `json:"role"`
+	// Content is a plain string, or — for a message carrying images — a slice
+	// of oaiPart (the multimodal content form).
+	Content    any           `json:"content"`
 	ToolCalls  []oaiToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string        `json:"tool_call_id,omitempty"`
 	Name       string        `json:"name,omitempty"`
+}
+
+// oaiPart is one element of multimodal message content.
+type oaiPart struct {
+	Type     string       `json:"type"` // "text" | "image_url"
+	Text     string       `json:"text,omitempty"`
+	ImageURL *oaiImageURL `json:"image_url,omitempty"`
+}
+
+type oaiImageURL struct {
+	URL string `json:"url"` // data:<media_type>;base64,<data>
+}
+
+// oaiContent renders text plus images as multimodal parts; text alone stays a
+// plain string, which every OpenAI-compatible server accepts.
+func oaiContent(text string, images []Image) any {
+	if len(images) == 0 {
+		return text
+	}
+	parts := []oaiPart{}
+	if text != "" {
+		parts = append(parts, oaiPart{Type: "text", Text: text})
+	}
+	for _, im := range images {
+		parts = append(parts, oaiPart{Type: "image_url", ImageURL: &oaiImageURL{URL: "data:" + im.MediaType + ";base64," + im.Data}})
+	}
+	return parts
 }
 
 type oaiTool struct {
@@ -151,8 +180,34 @@ type oaiStreamChunk struct {
 
 func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
 	req := oaiRequest{Model: o.Model, Stream: true, StreamOptions: &oaiStreamOptions{IncludeUsage: true}}
+	// Tool messages must carry string content in the OpenAI format, so images
+	// produced by a tool (read_file on a PNG) are held back and delivered in one
+	// user message right after that turn's block of tool results — a valid
+	// assistant → tool… → user sequence that the model sees as "here are the
+	// images from those results".
+	var pending []Image
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		note := "Image from the tool result above:"
+		if len(pending) > 1 {
+			note = fmt.Sprintf("The %d images from the tool results above, in order:", len(pending))
+		}
+		req.Messages = append(req.Messages, oaiMessage{Role: "user", Content: oaiContent(note, pending)})
+		pending = nil
+	}
 	for _, m := range messages {
+		if m.Role != "tool" {
+			flush()
+		}
 		om := oaiMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
+		switch m.Role {
+		case "user":
+			om.Content = oaiContent(m.Content, m.Images)
+		case "tool":
+			pending = append(pending, m.Images...)
+		}
 		for _, tc := range m.ToolCalls {
 			var c oaiToolCall
 			c.ID = tc.ID
@@ -163,6 +218,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		}
 		req.Messages = append(req.Messages, om)
 	}
+	flush()
 	for _, t := range tools {
 		var ot oaiTool
 		ot.Type = "function"

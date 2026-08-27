@@ -36,6 +36,10 @@ type Tool struct {
 	// HTTP fetch, a blocking wait — must derive its own deadline from it rather
 	// than context.Background(), or the interrupt can't reach it.
 	Run func(ctx context.Context, args string) (string, error)
+	// RunRich, when set, is used instead of Run by the agent loop: it can return
+	// images alongside the text result (read_file on a PNG). Run should still
+	// be set — as the text-only fallback — for callers that only know Run.
+	RunRich func(ctx context.Context, args string) (string, []provider.Image, error)
 }
 
 // Validate checks raw tool-call arguments against the tool's JSON-schema
@@ -263,7 +267,7 @@ func obj(props map[string]any, required ...string) map[string]any {
 	}
 	return m
 }
-func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+func str(desc string) map[string]any  { return map[string]any{"type": "string", "description": desc} }
 func intp(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
 
 func parse(args string, dst any) error {
@@ -287,55 +291,70 @@ func resolve(root, path string) string {
 // ---- read_file ----
 
 func readFile(root string) *Tool {
+	rich := func(_ context.Context, args string) (string, []provider.Image, error) {
+		var a struct {
+			Path   string `json:"path"`
+			Offset int    `json:"offset"`
+			Limit  int    `json:"limit"`
+		}
+		if err := parse(args, &a); err != nil {
+			return "", nil, err
+		}
+		full := resolve(root, a.Path)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return "", nil, err
+		}
+		if isImage(data) {
+			// The image itself goes to the model as image content; the text
+			// names what it is so the transcript (and a model that can't see
+			// images) still makes sense.
+			img, desc, err := LoadImage(a.Path, data)
+			if err != nil {
+				return "", nil, err
+			}
+			return fmt.Sprintf("[image %s (%s) — attached to this result for viewing]", a.Path, desc), []provider.Image{img}, nil
+		}
+		text := string(data)
+		if isPDF(data) {
+			if text, err = extractPDFText(full); err != nil {
+				return "", nil, fmt.Errorf("%s: %w", a.Path, err)
+			}
+		}
+		lines := strings.Split(text, "\n")
+		start := a.Offset
+		if start < 1 {
+			start = 1
+		}
+		limit := a.Limit
+		if limit <= 0 {
+			limit = 2000
+		}
+		end := start - 1 + limit
+		if end > len(lines) {
+			end = len(lines)
+		}
+		var b strings.Builder
+		for i := start - 1; i < end; i++ {
+			fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
+		}
+		if end < len(lines) {
+			fmt.Fprintf(&b, "... (%d more lines; call again with offset=%d)\n", len(lines)-end, end+1)
+		}
+		return b.String(), nil, nil
+	}
 	return &Tool{
 		Name:        "read_file",
-		Description: "Read a file from the working directory and return it with line numbers. PDF files are converted to plain text automatically (page markers included; table layout preserved).",
+		Description: "Read a file from the working directory and return it with line numbers. PDF files are converted to plain text automatically (page markers included; table layout preserved). Image files (png, jpeg, gif, webp) are returned as an image you can look at.",
 		Parameters: obj(map[string]any{
 			"path":   str("file path, relative to the working directory or absolute"),
 			"offset": intp("1-indexed line to start from (optional)"),
 			"limit":  intp("max lines to return (optional, default 2000)"),
 		}, "path"),
-		Run: func(_ context.Context, args string) (string, error) {
-			var a struct {
-				Path   string `json:"path"`
-				Offset int    `json:"offset"`
-				Limit  int    `json:"limit"`
-			}
-			if err := parse(args, &a); err != nil {
-				return "", err
-			}
-			full := resolve(root, a.Path)
-			data, err := os.ReadFile(full)
-			if err != nil {
-				return "", err
-			}
-			text := string(data)
-			if isPDF(data) {
-				if text, err = extractPDFText(full); err != nil {
-					return "", fmt.Errorf("%s: %w", a.Path, err)
-				}
-			}
-			lines := strings.Split(text, "\n")
-			start := a.Offset
-			if start < 1 {
-				start = 1
-			}
-			limit := a.Limit
-			if limit <= 0 {
-				limit = 2000
-			}
-			end := start - 1 + limit
-			if end > len(lines) {
-				end = len(lines)
-			}
-			var b strings.Builder
-			for i := start - 1; i < end; i++ {
-				fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
-			}
-			if end < len(lines) {
-				fmt.Fprintf(&b, "... (%d more lines; call again with offset=%d)\n", len(lines)-end, end+1)
-			}
-			return b.String(), nil
+		RunRich: rich,
+		Run: func(ctx context.Context, args string) (string, error) {
+			out, _, err := rich(ctx, args)
+			return out, err
 		},
 	}
 }

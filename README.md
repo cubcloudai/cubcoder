@@ -48,6 +48,10 @@ cubcoder "add a /health endpoint and a test for it"   # one-shot
 cubcoder                                               # interactive REPL
 cubcoder -yes "..."                                    # auto-approve writes/commands
 cubcoder -attach report.pdf "summarize the findings"   # document in context (repeatable)
+cubcoder -attach shot.png "why is this dialog clipped?" # images work too
+cubcoder -continue                                     # pick up the last session in this directory
+cubcoder -resume 20260826-15                           # resume a specific session (id or unique prefix)
+cubcoder sessions                                      # list saved sessions
 ```
 
 Config resolves in this order: **flags > `CUBCODER_*` env vars > config file >
@@ -66,7 +70,9 @@ mid-run.
 | `/model [name]`  | show or switch the model mid-session                |
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
-| `/attach <path>` | attach a document (text or PDF) to your next message (`/attach` lists, `/attach clear` drops) |
+| `/attach <path>` | attach a document (text, PDF, or image) to your next message (`/attach` lists, `/attach clear` drops) |
+| `/sessions`      | list saved sessions (this directory marked `*`)     |
+| `/resume [id]`   | load a saved session (latest for this directory when no id) |
 | `/sudo [forget]` | show or forget the remembered sudo password         |
 | `/label <text>`  | label this window: sets the terminal title (`/label clear` to undo) |
 | `/agents`        | list worker agents and their status                 |
@@ -93,6 +99,25 @@ so the model can read any section verbatim with read_file when detail matters.
 The REPL asks before digesting, since it costs one model call per section and
 can take several minutes; `-attach` at launch digests automatically with a
 notice.
+
+Every completed turn is saved to `~/.cubcoder/sessions/<id>.json` (mode
+`0600`, since transcripts contain your code), so a session survives exit, a
+gateway hiccup, or a closed laptop. `cubcoder -continue` resumes the most recent
+session started in the current directory; `-resume <id>` (a unique prefix is
+enough) resumes any session, and `cubcoder sessions` or `/sessions` lists them.
+`/resume` switches sessions mid-REPL, saving the one you leave. `/reset` starts
+a new session id and leaves the old file in place. A resumed session runs under
+the current system prompt (so a changed `agents.md` applies) and warns when it
+was recorded in a different directory. The newest 100 sessions are kept; pass
+`-no-save` (or `CUBCODER_NO_SAVE=1`) to keep a session off disk, or set
+`CUBCODER_SESSIONS` to move the directory.
+
+Images go to the model as pictures, not text. `read_file` on a PNG, JPEG, GIF,
+or WebP (detected by content, up to 5 MiB) returns the image itself for a
+vision-capable model to look at, with a one-line description in the transcript;
+`/attach shot.png` puts a screenshot in your next message the same way. The
+served Qwen 3.6 model reads images. A stale image read is
+evicted like a stale text read, so screenshots don't pile up in context.
 
 Context is managed automatically: token counts come from the server's exact
 accounting per request (not a guess), and when the conversation passes 75% of
@@ -151,6 +176,10 @@ the orchestration tools above. Every tool resolves paths against, and runs in,
 its own agent's working directory, which is what keeps parallel workers
 isolated.
 
+`read_file` returns images (png/jpeg/gif/webp, by magic bytes) as image
+content the model can see; the text result names the file, format, dimensions
+and size.
+
 `read_file` handles PDFs: it detects them by content (magic bytes, not
 extension) and returns extracted text with `--- page N ---` markers. When
 poppler's `pdftotext` is installed it is used with `-layout`, which keeps table
@@ -170,6 +199,7 @@ scope).
 | `internal/provider`        | model backends (OpenAI-compatible; Claude next) |
 | `internal/tools`           | local coding tools                        |
 | `internal/config`          | flag/env config resolution                |
+| `internal/session`         | saved sessions (~/.cubcoder/sessions)     |
 
 ## Design notes
 
