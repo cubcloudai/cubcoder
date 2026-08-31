@@ -210,12 +210,15 @@ func (c *Console) ForgetSudo() bool {
 // (the original behavior). Equivalent to NewIn("").
 func New() *Registry { return NewIn("") }
 
-// NewIn builds a registry whose tools resolve relative paths against root and
-// run commands with root as their working directory. An empty root means the
-// process working directory — file ops use paths as given and commands inherit
-// the process CWD. This lets several agents share one process while each works
-// in its own directory (e.g. a git worktree). Commands run non-interactively
-// with their output captured; use NewInteractive to allow terminal input.
+// NewIn builds a registry whose tools resolve paths against root and run
+// commands with root as their working directory. An empty root means the
+// process working directory — file ops use paths as given (absolute paths
+// allowed) and commands inherit the process CWD. A non-empty root is a jail:
+// file-tool paths that resolve outside it (`..`, an absolute path elsewhere, a
+// symlink out) are rejected, which is what keeps a background worker inside
+// its git worktree. Commands still run with the worktree as cwd but are not
+// themselves path-jailed (the shell can reach anywhere). Use NewInteractive
+// to allow terminal input.
 func NewIn(root string) *Registry { return newRegistry(root, nil) }
 
 // NewInteractive is NewIn with a Console attached, so commands that prompt for
@@ -277,15 +280,99 @@ func parse(args string, dst any) error {
 	return json.Unmarshal([]byte(args), dst)
 }
 
-// resolve maps a tool path argument to a real filesystem path. Absolute paths
-// pass through unchanged; relative paths are joined onto root. An empty root
-// leaves the path as-is (process-CWD behavior). This is what keeps each agent's
-// file access inside its own working directory.
-func resolve(root, path string) string {
-	if root == "" || filepath.IsAbs(path) {
-		return path
+// resolve maps a tool path argument to a real filesystem path.
+//
+// An empty root leaves the path as-is (process-CWD behavior for the lead
+// agent). A non-empty root is a jail: the path is joined onto root when
+// relative, then cleaned and symlink-resolved, and rejected if the result
+// is not inside root. Absolute paths are allowed only when they land inside
+// the jail. This is what keeps a worker agent from writing `/etc/...` or
+// `../../secret` even though it auto-approves.
+func resolve(root, path string) (string, error) {
+	if path == "" {
+		path = "."
 	}
-	return filepath.Join(root, path)
+	if root == "" {
+		return path, nil
+	}
+	rootAbs, err := canonicalRoot(root)
+	if err != nil {
+		return "", err
+	}
+	var full string
+	if filepath.IsAbs(path) {
+		full = filepath.Clean(path)
+	} else {
+		full = filepath.Join(rootAbs, path)
+	}
+	full = canonicalPath(full)
+	rel, err := filepath.Rel(rootAbs, full)
+	if err != nil || !inRoot(rel) {
+		return "", fmt.Errorf("path %q is outside the working directory", path)
+	}
+	return full, nil
+}
+
+// jailRel is resolve for tools that pass a path to a command running with
+// Dir=root (rg, git). It returns a path relative to root so the command
+// cannot be pointed at an escaped location even if it ignores our cwd.
+func jailRel(root, path string) (string, error) {
+	full, err := resolve(root, path)
+	if err != nil {
+		return "", err
+	}
+	if root == "" {
+		return full, nil
+	}
+	rootAbs, err := canonicalRoot(root)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(rootAbs, full)
+	if err != nil || !inRoot(rel) {
+		return "", fmt.Errorf("path %q is outside the working directory", path)
+	}
+	return rel, nil
+}
+
+func canonicalRoot(root string) (string, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		return r, nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+// canonicalPath symlink-resolves path when it exists. For a path that does
+// not exist yet (write_file creating a new file), it resolves the longest
+// existing prefix and joins the rest, so a symlink-out-of-jail parent is
+// still caught.
+func canonicalPath(path string) string {
+	path = filepath.Clean(path)
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		return r
+	}
+	var rest []string
+	cur := path
+	for {
+		dir := filepath.Dir(cur)
+		if dir == cur {
+			break
+		}
+		rest = append([]string{filepath.Base(cur)}, rest...)
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(append([]string{r}, rest...)...)
+		}
+		cur = dir
+	}
+	return path
+}
+
+func inRoot(rel string) bool {
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
 // ---- read_file ----
@@ -300,7 +387,10 @@ func readFile(root string) *Tool {
 		if err := parse(args, &a); err != nil {
 			return "", nil, err
 		}
-		full := resolve(root, a.Path)
+		full, err := resolve(root, a.Path)
+		if err != nil {
+			return "", nil, err
+		}
 		data, err := os.ReadFile(full)
 		if err != nil {
 			return "", nil, err
@@ -347,7 +437,7 @@ func readFile(root string) *Tool {
 		Name:        "read_file",
 		Description: "Read a file from the working directory and return it with line numbers. PDF files are converted to plain text automatically (page markers included; table layout preserved). Image files (png, jpeg, gif, webp) are returned as an image you can look at.",
 		Parameters: obj(map[string]any{
-			"path":   str("file path, relative to the working directory or absolute"),
+			"path":   str("file path, relative to the working directory (or absolute inside it)"),
 			"offset": intp("1-indexed line to start from (optional)"),
 			"limit":  intp("max lines to return (optional, default 2000)"),
 		}, "path"),
@@ -376,7 +466,11 @@ func listDir(root string) *Tool {
 			if a.Path == "" {
 				a.Path = "."
 			}
-			entries, err := os.ReadDir(resolve(root, a.Path))
+			full, err := resolve(root, a.Path)
+			if err != nil {
+				return "", err
+			}
+			entries, err := os.ReadDir(full)
 			if err != nil {
 				return "", err
 			}
@@ -418,9 +512,13 @@ func searchCode(root string) *Tool {
 			if a.Path == "" {
 				a.Path = "."
 			}
+			searchPath, err := jailRel(root, a.Path)
+			if err != nil {
+				return "", err
+			}
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "rg", "--no-heading", "--line-number", "--color=never", "--max-count=50", "--", a.Pattern, a.Path)
+			cmd := exec.CommandContext(ctx, "rg", "--no-heading", "--line-number", "--color=never", "--max-count=50", "--", a.Pattern, searchPath)
 			cmd.Dir = root // relative paths (and ".") resolve inside this agent's directory
 			out, err := cmd.CombinedOutput()
 			if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 1 {
@@ -465,7 +563,11 @@ func gitDiff(root string) *Tool {
 				cmdArgs = append(cmdArgs, a.Ref)
 			}
 			if a.Path != "" {
-				cmdArgs = append(cmdArgs, "--", a.Path)
+				p, err := jailRel(root, a.Path)
+				if err != nil {
+					return "", err
+				}
+				cmdArgs = append(cmdArgs, "--", p)
 			}
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
@@ -668,7 +770,7 @@ func writeFile(root string) *Tool {
 		Description: "Create or overwrite a file. Creates parent directories as needed.",
 		Mutating:    true,
 		Parameters: obj(map[string]any{
-			"path":    str("file path"),
+			"path":    str("file path, relative to the working directory (or absolute inside it)"),
 			"content": str("full file contents"),
 		}, "path", "content"),
 		Run: func(_ context.Context, args string) (string, error) {
@@ -679,7 +781,10 @@ func writeFile(root string) *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			path := resolve(root, a.Path)
+			path, err := resolve(root, a.Path)
+			if err != nil {
+				return "", err
+			}
 			if dir := filepath.Dir(path); dir != "" {
 				_ = os.MkdirAll(dir, 0o755)
 			}
@@ -699,7 +804,7 @@ func editFile(root string) *Tool {
 		Description: "Replace an exact, unique snippet in a file. 'search' must match exactly once.",
 		Mutating:    true,
 		Parameters: obj(map[string]any{
-			"path":    str("file path"),
+			"path":    str("file path, relative to the working directory (or absolute inside it)"),
 			"search":  str("exact text to find (must be unique in the file)"),
 			"replace": str("replacement text"),
 		}, "path", "search", "replace"),
@@ -712,7 +817,10 @@ func editFile(root string) *Tool {
 			if err := parse(args, &a); err != nil {
 				return "", err
 			}
-			path := resolve(root, a.Path)
+			path, err := resolve(root, a.Path)
+			if err != nil {
+				return "", err
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return "", err

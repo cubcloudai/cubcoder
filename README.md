@@ -81,8 +81,13 @@ mid-run.
 | `/agents clean`  | remove all worker worktrees and branches            |
 | `/help`, `exit`  | help / quit                                         |
 
-At any confirmation prompt: `y` allow once, `N` deny (default), `a` allow and
-stop asking for the rest of the session (same as `/auto on`).
+At the prompt: ↑/↓ recalls previous submissions (persisted in
+`~/.cubcoder/history`, or `$CUBCODER_HISTORY`); ←/→ move the cursor, Ctrl-A/E
+jump to the start/end, Ctrl-W deletes the previous word. Once context is 75%
+full the prompt shows the percentage. At any confirmation prompt the change
+is shown as a unified diff (or the command and cwd); `y` allow once, `N` deny
+(default), `a` allow and stop asking for the rest of the session (same as
+`/auto on`).
 
 `/attach <path>` (or `-attach` at launch) puts a document straight into the
 prompt context: the file's text rides inside your next message, fenced with
@@ -165,7 +170,11 @@ to the terminal (their output goes to per-agent logs); watch them with
 Worktrees live in a temp dir outside the repo and are **not** deleted on exit,
 so work survives on its branch. Run `/agents clean` to remove them. Background
 workers auto-approve their own file writes and commands since they cannot prompt
-interactively; the worktree is their sandbox.
+interactively; the worktree is their sandbox. File tools (`read_file`,
+`write_file`, `edit_file`, `list_dir`, `search_code`, `git_diff`) refuse any
+path that resolves outside that worktree — `..`, an absolute path elsewhere, or
+a symlink that leaves the jail. The lead agent (empty root, user-approved) is
+not jailed.
 
 ## Tools
 
@@ -173,8 +182,8 @@ interactively; the worktree is their sandbox.
 `write_file`, `edit_file` (unique search/replace), `run_command` (sh -c, 120s).
 Writes and commands prompt for confirmation unless `-yes`. The lead also gets
 the orchestration tools above. Every tool resolves paths against, and runs in,
-its own agent's working directory, which is what keeps parallel workers
-isolated.
+its own agent's working directory; a worker's paths are jailed to its worktree
+so auto-approved writes cannot walk out with `..` or an absolute path.
 
 `read_file` returns images (png/jpeg/gif/webp, by magic bytes) as image
 content the model can see; the text result names the file, format, dimensions

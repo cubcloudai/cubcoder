@@ -2,6 +2,7 @@ package orchestrator_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,8 +20,8 @@ import (
 // answer. Each worker gets its own instance (state isn't shared).
 type fakeProvider struct{ calls int }
 
-func (f *fakeProvider) Name() string        { return "fake" }
-func (f *fakeProvider) ContextWindow() int  { return 100000 }
+func (f *fakeProvider) Name() string       { return "fake" }
+func (f *fakeProvider) ContextWindow() int { return 100000 }
 func (f *fakeProvider) Chat(_ context.Context, _ []provider.Message, _ []provider.ToolSchema, onText provider.StreamFunc) (*provider.Response, error) {
 	f.calls++
 	if f.calls == 1 {
@@ -149,5 +150,57 @@ func TestWaitOnProgress(t *testing.T) {
 	last := paints[len(paints)-1]
 	if len(last) != 1 || last[0].Status != orchestrator.StatusDone {
 		t.Fatalf("final paint = %+v, want one done worker", last)
+	}
+}
+
+// jailbreakProvider asks write_file to land outside the worktree. The worker
+// auto-approves, so the path jail — not a prompt — has to stop it.
+type jailbreakProvider struct {
+	calls int
+	path  string
+}
+
+func (f *jailbreakProvider) Name() string       { return "fake" }
+func (f *jailbreakProvider) ContextWindow() int { return 100000 }
+func (f *jailbreakProvider) Chat(_ context.Context, _ []provider.Message, _ []provider.ToolSchema, onText provider.StreamFunc) (*provider.Response, error) {
+	f.calls++
+	if f.calls == 1 {
+		args, _ := json.Marshal(map[string]string{"path": f.path, "content": "pwned"})
+		return &provider.Response{ToolCalls: []provider.ToolCall{{
+			ID: "1", Name: "write_file", Args: string(args),
+		}}}, nil
+	}
+	if onText != nil {
+		onText("gave up")
+	}
+	return &provider.Response{Content: "gave up"}, nil
+}
+
+func TestWorkerCannotWriteOutsideWorktree(t *testing.T) {
+	repo := gitInit(t)
+	outside := t.TempDir()
+	target := filepath.Join(outside, "pwned.txt")
+	make := func(worktree string) (*agent.Agent, error) {
+		return agent.New(&jailbreakProvider{path: target}, tools.NewIn(worktree)), nil
+	}
+	c := orchestrator.New(repo, make)
+	w, err := c.Delegate("jail", "write outside")
+	if err != nil {
+		t.Fatalf("Delegate: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c.Wait(ctx, nil)
+	defer c.Cleanup()
+
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("worker wrote outside its worktree: %s", target)
+	}
+	log, ok := c.Log(w.ID)
+	if !ok {
+		t.Fatal("missing worker log")
+	}
+	if !strings.Contains(log, "outside the working directory") {
+		t.Errorf("worker log should report the jail; got:\n%s", log)
 	}
 }

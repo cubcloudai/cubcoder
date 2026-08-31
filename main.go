@@ -231,7 +231,7 @@ flags:
 		ag.MaxIters = cfg.MaxIters
 	}
 	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
-	stdin := &lineReader{in: bufio.NewReader(os.Stdin)}
+	stdin := &lineReader{in: bufio.NewReader(os.Stdin), history: loadHistory()}
 
 	// Let interactive commands ask the user a yes/no question through the
 	// REPL's reader — used to offer remembering a typed sudo password for the
@@ -260,13 +260,10 @@ flags:
 		}
 	}
 
-	ag.OnText = func(delta string) { fmt.Print(delta) }
-	ag.OnToolCall = func(name, args string) {
-		fmt.Printf("%s→ %s%s %s%s%s\n", cyan, name, reset, dim, truncate(oneLine(args), 100), reset)
-	}
-	ag.OnToolResult = func(name, result string) {
-		fmt.Printf("%s  %s%s\n", dim, truncate(oneLine(result), 120), reset)
-	}
+	ui := &turnUI{}
+	ag.OnText = ui.onText
+	ag.OnToolCall = ui.onToolCall
+	ag.OnToolResult = ui.onToolResult
 	ag.Confirm = func(name, args string) bool {
 		if cfg.AutoApprove {
 			return true
@@ -357,7 +354,7 @@ flags:
 
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
-		run(ag, stdin, strings.Join(args, " "))
+		run(ag, stdin, ui, strings.Join(args, " "))
 		persist()
 		reportExit(coord)
 		return
@@ -368,7 +365,7 @@ flags:
 	// keystrokes ourselves, instead of the kernel splitting input at each
 	// newline and echoing the paste markers as literal text. A signal handler
 	// and a defer both restore the terminal so we never leave it raw.
-	fmt.Println(dim + "interactive — type a request; Esc interrupts a running turn, /reset to clear, /help, Ctrl-D to exit" + reset)
+	fmt.Println(dim + "interactive — type a request; ↑↓ history, arrows to edit, Esc interrupts a running turn, /reset to clear, /help, Ctrl-D to exit" + reset)
 	if isTerminal(os.Stdin) {
 		if restore, ok := makeRawInput(os.Stdin.Fd()); ok {
 			stdin.raw = true
@@ -382,7 +379,8 @@ flags:
 	}
 	hot := false // tracks whether we've already warned about a near-full context
 	for {
-		line, err := stdin.ReadLine(cyan + "› " + reset)
+		used, window := ag.ContextUsage()
+		line, err := stdin.ReadLine(replPrompt(used, window))
 		if errors.Is(err, errEsc) {
 			continue // Esc at an empty prompt: nothing to interrupt, just reprompt
 		}
@@ -392,9 +390,11 @@ flags:
 			return
 		}
 		line = strings.TrimSpace(line)
-		switch {
-		case line == "":
+		if line == "" {
 			continue
+		}
+		stdin.addHistory(line)
+		switch {
 		case line == "exit" || line == "quit":
 			reportExit(coord)
 			return
@@ -586,10 +586,10 @@ flags:
 			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, session id, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, session id, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
-		run(ag, stdin, line)
+		run(ag, stdin, ui, line)
 		persist()
 		hot = warnHeadroom(ag, hot)
 	}
@@ -1097,7 +1097,7 @@ var activeEsc *escWatcher
 // pump goroutine, which the command joins before its tool returns.
 var activeCancel context.CancelFunc
 
-func run(ag *agent.Agent, in *lineReader, input string) {
+func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) {
 	ctx := context.Background()
 	// Esc-to-interrupt needs the raw-mode REPL: off a tty (one-shot, piped)
 	// there is no live keystroke stream to watch, and Ctrl-C already covers
@@ -1116,50 +1116,23 @@ func run(ag *agent.Agent, in *lineReader, input string) {
 			}()
 		}
 	}
-	if err := ag.Run(ctx, input); err != nil {
+	if ui != nil {
+		ui.reset()
+	}
+	before, window := ag.ContextUsage()
+	start := time.Now()
+	err := ag.Run(ctx, input)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Println(dim + "(interrupted — conversation kept; send a new message to continue)" + reset)
-			return
+		} else {
+			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 		}
-		fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 	}
-}
-
-// preview renders what a mutating tool will do, before the confirm prompt.
-func preview(name, args string) string {
-	var b strings.Builder
-	switch name {
-	case "write_file":
-		var a struct{ Path, Content string }
-		_ = json.Unmarshal([]byte(args), &a)
-		fmt.Fprintf(&b, "%swrite %s%s\n", yellow, a.Path, reset)
-		for _, ln := range head(a.Content, 14) {
-			fmt.Fprintf(&b, "%s+ %s%s\n", green, ln, reset)
-		}
-	case "edit_file":
-		var a struct{ Path, Search, Replace string }
-		_ = json.Unmarshal([]byte(args), &a)
-		fmt.Fprintf(&b, "%sedit %s%s\n", yellow, a.Path, reset)
-		for _, ln := range head(a.Search, 10) {
-			fmt.Fprintf(&b, "%s- %s%s\n", red, ln, reset)
-		}
-		for _, ln := range head(a.Replace, 10) {
-			fmt.Fprintf(&b, "%s+ %s%s\n", green, ln, reset)
-		}
-	case "run_command":
-		var a struct{ Command string }
-		_ = json.Unmarshal([]byte(args), &a)
-		fmt.Fprintf(&b, "%s$ %s%s\n", yellow, a.Command, reset)
+	if ui != nil {
+		after, _ := ag.ContextUsage()
+		ui.printFooter(time.Since(start), before, after, window)
 	}
-	return b.String()
-}
-
-func head(s string, n int) []string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = append(lines[:n], fmt.Sprintf("… (%d more lines)", len(lines)-n))
-	}
-	return lines
 }
 
 // Bracketed-paste control sequences. pasteOn/pasteOff toggle the terminal's
@@ -1178,10 +1151,117 @@ const (
 // internal newlines are kept rather than submitting the line, which is what
 // lets multi-line pastes arrive as a single request. Off a tty (pipe / one-shot
 // stdin) it falls back to plain line-buffered reads.
+//
+// In raw mode the editor supports left/right cursor movement, Ctrl-A/E, Ctrl-W,
+// and up/down through previous prompts. History is loaded from
+// ~/.cubcoder/history (or $CUBCODER_HISTORY) at startup and rewritten on each
+// new entry so it survives a restart.
 type lineReader struct {
 	in      *bufio.Reader
 	raw     bool
 	pending []byte // type-ahead handed back by the Esc watcher; drained first
+	history []string
+}
+
+const historyKeep = 1000
+
+func historyPath() (string, error) {
+	if p := os.Getenv("CUBCODER_HISTORY"); p != "" {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".cubcoder", "history"), nil
+}
+
+func loadHistory() []string {
+	p, err := historyPath()
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, `"`) {
+			var s string
+			if json.Unmarshal([]byte(line), &s) == nil {
+				out = append(out, s)
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func saveHistory(entries []string) error {
+	p, err := historyPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	if len(entries) > historyKeep {
+		entries = entries[len(entries)-historyKeep:]
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		enc, err := json.Marshal(e)
+		if err != nil {
+			continue
+		}
+		b.Write(enc)
+		b.WriteByte('\n')
+	}
+	dir := filepath.Dir(p)
+	tmp, err := os.CreateTemp(dir, ".history.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(b.String()); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, p)
+}
+
+// addHistory records a submitted prompt. Empty lines, consecutive duplicates,
+// and exit/quit are skipped so the file stays useful. Persistence is
+// best-effort: a failed write does not fail the prompt.
+func (lr *lineReader) addHistory(s string) {
+	s = strings.TrimRight(s, "\n")
+	if strings.TrimSpace(s) == "" || s == "exit" || s == "quit" {
+		return
+	}
+	if n := len(lr.history); n > 0 && lr.history[n-1] == s {
+		return
+	}
+	lr.history = append(lr.history, s)
+	if len(lr.history) > historyKeep {
+		lr.history = append([]string(nil), lr.history[len(lr.history)-historyKeep:]...)
+	}
+	_ = saveHistory(lr.history)
 }
 
 // inject queues bytes to be read before the live terminal — how keystrokes the
@@ -1245,13 +1325,16 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 	}
 	start := visibleWidth(prompt) % width
 	var buf []rune
+	pos := 0
 	paste := false
-	row, col := 0, start // cursor, relative to the row input starts on
+	row, col := 0, start // screen cursor, relative to the row input starts on
+	histIdx := len(lr.history)
+	draft := ""
 
 	// echo prints r and advances the tracked cursor. A rune that fills the
 	// last column is followed by an explicit newline so the cursor's position
 	// stays deterministic instead of depending on the terminal's pending-wrap
-	// behavior; the screen then matches replay() rune for rune.
+	// behavior; the screen then matches layout() rune for rune.
 	echo := func(r rune) {
 		if r == '\n' {
 			fmt.Print("\n") // ONLCR (OPOST kept on) adds the carriage return
@@ -1265,12 +1348,15 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			row, col = row+1, 0
 		}
 	}
-	// replay recomputes where the cursor lands after buf, using the same
-	// advance rules as echo.
-	replay := func() (r, c int) {
+	// layout is the screen position of the cursor after n runes of buf,
+	// using the same advance rules as echo. n may be len(buf) (the end).
+	layout := func(n int) (r, c int) {
 		r, c = 0, start
-		for _, x := range buf {
-			if x == '\n' {
+		if n > len(buf) {
+			n = len(buf)
+		}
+		for i := 0; i < n; i++ {
+			if buf[i] == '\n' {
 				r, c = r+1, 0
 				continue
 			}
@@ -1281,15 +1367,89 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 		}
 		return r, c
 	}
-	// erase moves the cursor back to the end of the (already shortened)
-	// buffer — up rows if needed — and clears from there to end of screen.
-	erase := func() {
-		r, c := replay()
-		if n := row - r; n > 0 {
-			fmt.Printf("\033[%dA", n)
+	moveTo := func(nr, nc int) {
+		if nr < row {
+			fmt.Printf("\033[%dA", row-nr)
+		} else if nr > row {
+			fmt.Printf("\033[%dB", nr-row)
 		}
-		fmt.Printf("\033[%dG\033[J", c+1) // CHA is 1-based
-		row, col = r, c
+		fmt.Printf("\033[%dG", nc+1) // CHA is 1-based
+		row, col = nr, nc
+	}
+	// redrawFrom reprints buf[from:] and clears leftover glyphs from a
+	// previously longer line, then parks the cursor at pos.
+	redrawFrom := func(from int) {
+		if from < 0 {
+			from = 0
+		}
+		moveTo(layout(from))
+		for i := from; i < len(buf); i++ {
+			echo(buf[i])
+		}
+		fmt.Print("\033[J")
+		moveTo(layout(pos))
+	}
+	setBuf := func(s string) {
+		moveTo(0, start)
+		buf = []rune(s)
+		pos = len(buf)
+		row, col = 0, start
+		for _, x := range buf {
+			echo(x)
+		}
+		fmt.Print("\033[J")
+	}
+	insert := func(r rune) {
+		if pos == len(buf) {
+			buf = append(buf, r)
+			pos++
+			echo(r)
+			return
+		}
+		buf = append(buf, 0)
+		copy(buf[pos+1:], buf[pos:])
+		buf[pos] = r
+		pos++
+		redrawFrom(pos - 1)
+	}
+	goHistory := func(delta int) {
+		if len(lr.history) == 0 {
+			return
+		}
+		if histIdx == len(lr.history) {
+			draft = string(buf)
+		}
+		next := histIdx + delta
+		if next < 0 {
+			next = 0
+		}
+		if next > len(lr.history) {
+			next = len(lr.history)
+		}
+		if next == histIdx {
+			return
+		}
+		histIdx = next
+		if histIdx == len(lr.history) {
+			setBuf(draft)
+			return
+		}
+		setBuf(lr.history[histIdx])
+	}
+	deleteWord := func() {
+		if pos == 0 {
+			return
+		}
+		i := pos
+		for i > 0 && (buf[i-1] == ' ' || buf[i-1] == '\t') {
+			i--
+		}
+		for i > 0 && buf[i-1] != ' ' && buf[i-1] != '\t' && buf[i-1] != '\n' {
+			i--
+		}
+		buf = append(buf[:i], buf[pos:]...)
+		pos = i
+		redrawFrom(pos)
 	}
 
 	for {
@@ -1306,28 +1466,75 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			// readEscape blocked on the next byte and silently swallowed the
 			// user's following keystroke as a phantom "sequence body".
 			if lr.bareEsc() {
+				moveTo(layout(len(buf)))
 				fmt.Print("\n")
 				return "", errEsc
 			}
-			switch lr.readEscape() {
+			seq := lr.readEscape()
+			switch seq {
 			case pasteStart:
 				paste = true
 			case pasteEnd:
 				paste = false
+			default:
+				if paste {
+					break
+				}
+				switch seq {
+				case "[A", "OA": // up
+					goHistory(-1)
+				case "[B", "OB": // down
+					goHistory(1)
+				case "[C", "OC": // right
+					if pos < len(buf) {
+						pos++
+						moveTo(layout(pos))
+					}
+				case "[D", "OD": // left
+					if pos > 0 {
+						pos--
+						moveTo(layout(pos))
+					}
+				case "[H", "[1~", "[7~": // home
+					pos = 0
+					moveTo(layout(0))
+				case "[F", "[4~", "[8~": // end
+					pos = len(buf)
+					moveTo(layout(pos))
+				case "[3~": // delete
+					if pos < len(buf) {
+						buf = append(buf[:pos], buf[pos+1:]...)
+						redrawFrom(pos)
+					}
+				}
 			}
-			// other sequences (arrow keys, etc.) are ignored
 		case r == '\r' || r == '\n':
 			if paste { // a newline inside a paste is content, not submit
-				buf = append(buf, '\n')
-				echo('\n')
+				insert('\n')
 				continue
 			}
+			moveTo(layout(len(buf)))
 			fmt.Print("\n")
 			return string(buf), nil
 		case r == 0x7f || r == '\b': // backspace
-			if !paste && len(buf) > 0 {
-				buf = buf[:len(buf)-1]
-				erase()
+			if !paste && pos > 0 {
+				buf = append(buf[:pos-1], buf[pos:]...)
+				pos--
+				redrawFrom(pos)
+			}
+		case r == 0x01: // Ctrl-A: start of line
+			if !paste {
+				pos = 0
+				moveTo(layout(0))
+			}
+		case r == 0x05: // Ctrl-E: end of line
+			if !paste {
+				pos = len(buf)
+				moveTo(layout(pos))
+			}
+		case r == 0x17: // Ctrl-W: delete previous word
+			if !paste {
+				deleteWord()
 			}
 		case r == 0x04: // Ctrl-D
 			if len(buf) == 0 {
@@ -1335,13 +1542,13 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			}
 		case r == 0x15: // Ctrl-U: clear the whole submission
 			if !paste {
-				buf = buf[:0]
-				erase()
+				setBuf("")
+				draft = ""
+				histIdx = len(lr.history)
 			}
 		case r < 0x20: // ignore other control bytes
 		default:
-			buf = append(buf, r)
-			echo(r)
+			insert(r)
 		}
 	}
 }

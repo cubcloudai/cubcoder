@@ -3,6 +3,37 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- REPL prompt history and cursor movement. Up/down recalls previous
+  submissions (saved to `~/.cubcoder/history`, mode 0600, newest 1000 kept;
+  `$CUBCODER_HISTORY` relocates the file). Left/right move the cursor,
+  Ctrl-A/E jump to the start/end of the line, Ctrl-W deletes the previous
+  word, and Delete removes the character under the cursor. Arrow keys were
+  previously ignored. History is recorded at the main prompt only, so login
+  and approval answers are not saved; `exit`/`quit` and consecutive
+  duplicates are skipped.
+- Turn footer and a hot prompt. After each turn cubcoder prints a one-line
+  summary (`3 tools · 14s · 12,481 → 14,002 tokens`). Once context use
+  crosses 75% the prompt carries a trailing `76%`; at 85% it turns yellow,
+  matching the headroom warning.
+
+### Changed
+- Worker path jail. A rooted tool registry (background workers) rejects
+  `read_file` / `write_file` / `edit_file` / `list_dir` / `search_code` /
+  `git_diff` paths that resolve outside the worktree: `..`, an absolute path
+  elsewhere, or a symlink that leaves the jail. The lead agent is unchanged
+  (empty root, user-approved). Commands still run with the worktree as cwd
+  and are not themselves path-jailed.
+- Tool call lines show a path or command, not truncated JSON
+  (`→ write_file  internal/tools/tools.go`). Results sit on the next line,
+  dim on success and red on `Error:` or a non-zero `exit_code`. A blank
+  line separates tool batches from the model's text.
+- Approval preview for `write_file` and `edit_file` is a unified diff
+  against the file on disk (20 lines, with context). New files are marked
+  as such. `run_command` shows the cwd it will run in.
+
 ## [0.1.18] - 2026-08-26
 
 ### Added
