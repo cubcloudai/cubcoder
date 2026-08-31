@@ -3,7 +3,7 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
-## [Unreleased]
+## [0.1.19] - 2026-08-30
 
 ### Added
 - REPL prompt history and cursor movement. Up/down recalls previous
