@@ -8,21 +8,24 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"cubcoder/internal/agent"
+	"cubcoder/internal/tools"
 )
 
 // LeadSystemPrompt instructs the lead agent on the delegate/wait/review/merge
 // workflow. Workers run the default cubcoder prompt; only the lead orchestrates.
 const LeadSystemPrompt = `You are the lead engineer in cubcoder. You coordinate a team of worker agents to build software faster by working in parallel.
 
-You have the normal coding tools (read_file, search_code, git_diff, write_file, edit_file, run_command), which operate on the main repository, plus orchestration tools:
+You have the normal coding tools (read_file, search_code, git_diff, write_file, apply_patch, edit_file, run_command), which operate on the main repository, plus orchestration tools:
 - delegate_task(name, task): start a worker agent on a subtask. It runs in the background, in its own git worktree on branch cubcoder/<name>, isolated from the other workers. Returns immediately. Use a short, distinct, filesystem-safe name (e.g. "frontend", "db").
 - wait_for_agents(ids): block until the given workers finish (omit ids to wait for all running workers). Returns each worker's final status and summary.
 - check_agents(): a non-blocking status snapshot of all workers.
@@ -103,7 +106,10 @@ func (w *Worker) onText(d string) {
 func (w *Worker) onToolCall(name, args string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	line := "→ " + name + " " + oneLine(truncate(args, 160))
+	line := "→ " + name
+	if brief := toolBrief(name, args); brief != "" {
+		line += " " + brief
+	}
 	fmt.Fprintf(&w.log, "\n%s\n", line)
 	w.lastLine = line
 	w.lastText.Reset() // text before a tool call isn't the final answer
@@ -204,6 +210,7 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 	w := &Worker{
 		ID: id, Name: name, Task: task, Branch: branch, Worktree: dir,
 		Started: time.Now(), status: StatusRunning, done: make(chan struct{}),
+		lastLine: "thinking",
 	}
 	ag.OnText = w.onText
 	ag.OnToolCall = w.onToolCall
@@ -469,4 +476,148 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// toolBrief pulls a scannable noun out of tool JSON (a path, a command) so
+// lastLine isn't a blob of arguments. Keep in sync with main.toolCallSummary.
+func toolBrief(name, args string) string {
+	var obj map[string]any
+	if json.Unmarshal([]byte(args), &obj) != nil {
+		return oneLine(truncate(args, 80))
+	}
+	str := func(k string) string {
+		s, _ := obj[k].(string)
+		return s
+	}
+	switch name {
+	case "read_file", "write_file", "edit_file", "list_dir":
+		return str("path")
+	case "apply_patch":
+		return strings.Join(tools.PatchPaths(str("patch")), ", ")
+	case "run_command":
+		return str("command")
+	case "search_code":
+		return str("pattern")
+	case "git_diff":
+		return str("ref") + str("path")
+	case "web_search":
+		return str("query")
+	case "fetch_url":
+		return str("url")
+	}
+	return ""
+}
+
+// Record is a persistable snapshot of a worker, including its log. Running
+// workers are recorded as stopped: they cannot be restarted from a session.
+type Record struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Task     string    `json:"task"`
+	Branch   string    `json:"branch"`
+	Worktree string    `json:"worktree"`
+	Status   Status    `json:"status"`
+	Summary  string    `json:"summary,omitempty"`
+	ErrMsg   string    `json:"err,omitempty"`
+	LastLine string    `json:"last_line,omitempty"`
+	Log      string    `json:"log,omitempty"`
+	Started  time.Time `json:"started"`
+	Finished time.Time `json:"finished,omitempty"`
+}
+
+const recordLogCap = 64 * 1024
+
+// Records exports every worker for session persistence.
+func (c *Coordinator) Records() []Record {
+	c.mu.Lock()
+	ws := make([]*Worker, 0, len(c.order))
+	for _, id := range c.order {
+		ws = append(ws, c.workers[id])
+	}
+	c.mu.Unlock()
+	if len(ws) == 0 {
+		return nil
+	}
+	out := make([]Record, 0, len(ws))
+	for _, w := range ws {
+		w.mu.Lock()
+		status := w.status
+		errMsg := w.errMsg
+		finished := w.finished
+		summary := w.summary
+		lastLine := w.lastLine
+		log := w.log.String()
+		w.mu.Unlock()
+		if status == StatusRunning {
+			status = StatusStopped
+			if errMsg == "" {
+				errMsg = "session ended while running"
+			}
+			if finished.IsZero() {
+				finished = time.Now()
+			}
+		}
+		if len(log) > recordLogCap {
+			keep := recordLogCap / 2
+			log = log[:keep] + "\n... [log truncated] ...\n" + log[len(log)-keep:]
+		}
+		out = append(out, Record{
+			ID: w.ID, Name: w.Name, Task: w.Task, Branch: w.Branch, Worktree: w.Worktree,
+			Status: status, Summary: summary, ErrMsg: errMsg, LastLine: lastLine,
+			Log: log, Started: w.Started, Finished: finished,
+		})
+	}
+	return out
+}
+
+// Restore loads worker records from a saved session so /agents and
+// read_agent_log still work. IDs that already exist (a running worker in this
+// process) are left alone. Returns how many records were added.
+func (c *Coordinator) Restore(recs []Record) int {
+	if len(recs) == 0 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	added := 0
+	for _, rec := range recs {
+		if rec.ID == "" {
+			continue
+		}
+		if _, exists := c.workers[rec.ID]; exists {
+			continue
+		}
+		status := rec.Status
+		if status == StatusRunning || status == "" {
+			status = StatusStopped
+		}
+		w := &Worker{
+			ID: rec.ID, Name: rec.Name, Task: rec.Task, Branch: rec.Branch, Worktree: rec.Worktree,
+			Started: rec.Started, status: status, summary: rec.Summary, errMsg: rec.ErrMsg,
+			lastLine: rec.LastLine, finished: rec.Finished, done: make(chan struct{}),
+		}
+		if rec.Finished.IsZero() {
+			w.finished = rec.Started
+		}
+		w.log.WriteString(rec.Log)
+		close(w.done)
+		c.workers[rec.ID] = w
+		c.order = append(c.order, rec.ID)
+		if n := workerSeq(rec.ID); n > c.seq {
+			c.seq = n
+		}
+		added++
+	}
+	return added
+}
+
+func workerSeq(id string) int {
+	if !strings.HasPrefix(id, "w") {
+		return 0
+	}
+	n, err := strconv.Atoi(id[1:])
+	if err != nil {
+		return 0
+	}
+	return n
 }

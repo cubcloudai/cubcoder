@@ -457,6 +457,26 @@ func TestEvictStaleReadsWriteSupersedesEarlierReads(t *testing.T) {
 	assertToolPairing(t, a.messages)
 }
 
+func TestEvictStaleReadsApplyPatchSupersedes(t *testing.T) {
+	big := strings.Repeat("x", 1000)
+	a := New(&stubProvider{}, tools.New())
+	a.messages = []provider.Message{
+		{Role: "system", Content: SystemPrompt},
+		{Role: "user", Content: "patch util.go"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: `{"path":"util.go"}`}}},
+		{Role: "tool", Content: "STALE-READ " + big, ToolCallID: "c1", Name: "read_file"},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c2", Name: "apply_patch", Args: `{"patch":"*** Update File: util.go\n@@\n-old\n+new\n"}`}}},
+		{Role: "tool", Content: "updated util.go", ToolCallID: "c2", Name: "apply_patch"},
+	}
+	if n := a.evictStaleReads(); n != 1 {
+		t.Fatalf("want 1 elided read, got %d", n)
+	}
+	if containsMsg(a.messages, "STALE-READ") {
+		t.Error("a read made stale by apply_patch must be elided")
+	}
+	assertToolPairing(t, a.messages)
+}
+
 // Results already small stay untouched: rewriting them saves nothing and
 // needlessly invalidates the gateway's prefix cache.
 func TestEvictStaleReadsSkipsSmallResults(t *testing.T) {

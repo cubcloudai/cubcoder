@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cubcoder/internal/orchestrator"
+	"cubcoder/internal/tools"
 )
 
 // Prompt % appears once compaction is in play (agent compactThreshold = 0.75).
@@ -21,8 +24,11 @@ const (
 
 // replPrompt is the REPL input prefix. Once context use crosses promptHotPct
 // it carries a trailing "76% " so the user sees pressure without /status.
-func replPrompt(used, window int) string {
+func replPrompt(used, window, workers int) string {
 	p := cyan + "› " + reset
+	if workers > 0 {
+		p += dim + fmt.Sprintf("%dw ", workers) + reset
+	}
 	if window <= 0 {
 		return p
 	}
@@ -35,6 +41,36 @@ func replPrompt(used, window int) string {
 		color = yellow
 	}
 	return p + color + fmt.Sprintf("%d%% ", pct) + reset
+}
+
+// workerSpinnerSuffix folds running workers into the lead spinner line.
+// width of 0 means unlimited.
+func workerSpinnerSuffix(snaps []orchestrator.Snapshot, width int) string {
+	var parts []string
+	for _, s := range snaps {
+		if s.Status != orchestrator.StatusRunning {
+			continue
+		}
+		bit := s.ID
+		if s.LastLine != "" {
+			bit += " " + s.LastLine
+		} else if s.Name != "" {
+			bit += " " + s.Name
+		}
+		parts = append(parts, bit)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	suffix := "  ·  " + strings.Join(parts, "  ·  ")
+	if width > 0 {
+		// The spinner prefix is roughly "| thinking… 12s" (~18 cols). Leave it.
+		budget := width - 20
+		if budget > 8 && len(suffix) > budget {
+			suffix = truncate(suffix, budget)
+		}
+	}
+	return suffix
 }
 
 func formatElapsed(d time.Duration) string {
@@ -76,6 +112,8 @@ func toolCallSummary(name, args string) string {
 	switch name {
 	case "read_file", "write_file", "edit_file", "list_dir":
 		return jsonString(args, "path")
+	case "apply_patch":
+		return strings.Join(tools.PatchPaths(jsonString(args, "patch")), ", ")
 	case "search_code":
 		pat := jsonString(args, "pattern")
 		if p := jsonString(args, "path"); p != "" && p != "." {
@@ -231,6 +269,8 @@ func preview(name, args string) string {
 		return previewWrite(args)
 	case "edit_file":
 		return previewEdit(args)
+	case "apply_patch":
+		return previewPatch(args)
 	case "run_command":
 		return previewCommand(args)
 	}
@@ -282,6 +322,36 @@ func previewEdit(args string) string {
 	}
 	updated := strings.Replace(content, a.Search, a.Replace, 1)
 	writeDiff(&b, content, updated)
+	return b.String()
+}
+
+func previewPatch(args string) string {
+	var a struct{ Patch string }
+	_ = json.Unmarshal([]byte(args), &a)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%sapply_patch%s\n", yellow, reset)
+	changes, err := tools.PlanPatch("", a.Patch)
+	if err != nil {
+		fmt.Fprintf(&b, "%s(%v)%s\n", red, err, reset)
+		writePrefixed(&b, a.Patch, " ", dim, 12)
+		return b.String()
+	}
+	for _, c := range changes {
+		fmt.Fprintf(&b, "%s%s %s%s\n", yellow, c.Op, c.Path, reset)
+		switch c.Op {
+		case "add":
+			fmt.Fprintf(&b, "%s(new file)%s\n", dim, reset)
+			writePrefixed(&b, c.New, "+", green, previewMaxLines)
+		case "delete":
+			writePrefixed(&b, c.Old, "-", red, previewMaxLines)
+		default:
+			if c.Old == c.New {
+				fmt.Fprintf(&b, "%s(no changes)%s\n", dim, reset)
+				continue
+			}
+			writeDiff(&b, c.Old, c.New)
+		}
+	}
 	return b.String()
 }
 

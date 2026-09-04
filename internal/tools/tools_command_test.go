@@ -8,6 +8,59 @@ import (
 	"time"
 )
 
+// Interactive run_command is a pty, so git/man/less would otherwise wait for
+// q. The child must see cat, even when the parent session has PAGER=less.
+func TestCommandEnvDisablesPagers(t *testing.T) {
+	t.Setenv("PAGER", "less")
+	t.Setenv("GIT_PAGER", "less")
+	t.Setenv("KEEP_ME", "yes")
+	env := commandEnv()
+	got := map[string]string{}
+	counts := map[string]int{}
+	for _, e := range env {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok {
+			continue
+		}
+		got[k] = v
+		counts[k]++
+	}
+	want := map[string]string{
+		"PAGER":         "cat",
+		"GIT_PAGER":     "cat",
+		"GH_PAGER":      "cat",
+		"MANPAGER":      "cat",
+		"SYSTEMD_PAGER": "cat",
+		"AWS_PAGER":     "",
+		"LESS":          "FRX",
+		"KEEP_ME":       "yes",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s=%q, want %q", k, got[k], v)
+		}
+		if counts[k] != 1 {
+			t.Errorf("%s appears %d times; want a single override", k, counts[k])
+		}
+	}
+}
+
+func TestRunCommandOverridesParentPager(t *testing.T) {
+	t.Setenv("PAGER", "less")
+	t.Setenv("GIT_PAGER", "less")
+	out, _ := runWith(t, 5*time.Second, 300*time.Millisecond,
+		`printf 'PAGER=%s GIT_PAGER=%s LESS=%s\n' "$PAGER" "$GIT_PAGER" "$LESS"`)
+	if strings.Contains(out, "less") {
+		t.Fatalf("child inherited a pager; got %q", out)
+	}
+	if !strings.Contains(out, "PAGER=cat") || !strings.Contains(out, "GIT_PAGER=cat") {
+		t.Fatalf("PAGER/GIT_PAGER must be cat; got %q", out)
+	}
+	if !strings.Contains(out, "LESS=FRX") {
+		t.Fatalf("LESS must be FRX; got %q", out)
+	}
+}
+
 // runWith executes the run_command tool with shrunken timeouts and restores
 // them afterwards.
 func runWith(t *testing.T, timeout, waitDelay time.Duration, command string) (string, time.Duration) {

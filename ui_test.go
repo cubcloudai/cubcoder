@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"cubcoder/internal/orchestrator"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -18,6 +20,7 @@ func TestToolCallSummary(t *testing.T) {
 	cases := []struct{ name, args, want string }{
 		{"write_file", `{"path":"internal/tools/tools.go","content":"x"}`, "internal/tools/tools.go"},
 		{"edit_file", `{"path":"main.go","search":"a","replace":"b"}`, "main.go"},
+		{"apply_patch", "{\"patch\":\"*** Update File: foo.go\\n@@\\n-a\\n+b\\n\"}", "foo.go"},
 		{"read_file", `{"path":"README.md","offset":1}`, "README.md"},
 		{"list_dir", `{"path":"internal"}`, "internal"},
 		{"run_command", `{"command":"go test ./internal/tools/"}`, "go test ./internal/tools/"},
@@ -113,20 +116,26 @@ func TestFormatElapsed(t *testing.T) {
 }
 
 func TestReplPromptHot(t *testing.T) {
-	plain := stripANSI(replPrompt(10, 100))
+	plain := stripANSI(replPrompt(10, 100, 0))
 	if plain != "› " {
 		t.Errorf("cool prompt = %q", plain)
 	}
-	hot := stripANSI(replPrompt(76, 100))
+	hot := stripANSI(replPrompt(76, 100, 0))
 	if hot != "› 76% " {
 		t.Errorf("hot prompt = %q want %q", hot, "› 76% ")
 	}
-	warn := replPrompt(90, 100)
+	warn := replPrompt(90, 100, 0)
 	if !strings.Contains(warn, yellow) {
 		t.Error("warnHot percent should be yellow")
 	}
-	if stripANSI(replPrompt(50, 0)) != "› " {
+	if stripANSI(replPrompt(50, 0, 0)) != "› " {
 		t.Error("unknown window should stay bare")
+	}
+	if got := stripANSI(replPrompt(10, 100, 2)); got != "› 2w " {
+		t.Errorf("workers prompt = %q", got)
+	}
+	if got := stripANSI(replPrompt(80, 100, 1)); got != "› 1w 80% " {
+		t.Errorf("workers+hot prompt = %q", got)
 	}
 }
 
@@ -209,6 +218,40 @@ func TestPreviewEditDiff(t *testing.T) {
 	}
 	if !strings.Contains(got, " func A()") || !strings.Contains(got, " func C()") {
 		t.Errorf("missing context:\n%s", got)
+	}
+}
+
+func TestWorkerSpinnerSuffix(t *testing.T) {
+	snaps := []orchestrator.Snapshot{
+		{ID: "w1", Name: "fe", Status: orchestrator.StatusRunning, LastLine: "→ edit_file web/app.go"},
+		{ID: "w2", Name: "db", Status: orchestrator.StatusDone, LastLine: "→ write_file db.sql"},
+	}
+	got := workerSpinnerSuffix(snaps, 0)
+	if !strings.Contains(got, "w1 → edit_file web/app.go") {
+		t.Fatalf("got %q", got)
+	}
+	if strings.Contains(got, "w2") {
+		t.Fatalf("done worker should be omitted: %q", got)
+	}
+	if workerSpinnerSuffix(nil, 80) != "" {
+		t.Fatal("no running workers should be empty")
+	}
+}
+
+func TestPreviewPatch(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "x.go")
+	if err := os.WriteFile(p, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch := "*** Update File: " + p + "\n@@\n-old\n+new\n"
+	args, err := json.Marshal(map[string]string{"patch": patch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := stripANSI(preview("apply_patch", string(args)))
+	if !strings.Contains(got, "update "+p) || !strings.Contains(got, "-old") || !strings.Contains(got, "+new") {
+		t.Errorf("preview:\n%s", got)
 	}
 }
 

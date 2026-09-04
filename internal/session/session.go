@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 )
 
@@ -32,6 +33,10 @@ type Session struct {
 	Created  time.Time          `json:"created"`
 	Updated  time.Time          `json:"updated"`
 	Messages []provider.Message `json:"messages"`
+	// Workers are snapshots of orchestrator workers (including logs) so
+	// /agents and read_agent_log still work after resume. Running workers
+	// are saved as stopped.
+	Workers []orchestrator.Record `json:"workers,omitempty"`
 }
 
 // keep is how many sessions are retained on disk; the oldest beyond it are

@@ -36,6 +36,9 @@ type spinner struct {
 	enabled bool
 	stop    chan struct{}
 	done    chan struct{}
+	// workers, if set, is polled each frame so background agent last-lines
+	// ride the thinking/running line instead of being invisible until /agents.
+	workers func() []orchestrator.Snapshot
 }
 
 func (s *spinner) Start(label string) {
@@ -58,7 +61,13 @@ func (s *spinner) Start(label string) {
 		// at normal intensity — dim can be near-invisible on dark schemes, and
 		// this line is the only liveness signal.
 		draw := func(i int) {
-			fmt.Printf("\r%c %s%s…%s %s", frames[i%len(frames)], dim, label, reset, time.Since(start).Round(time.Second))
+			line := fmt.Sprintf("%c %s%s…%s %s", frames[i%len(frames)], dim, label, reset, time.Since(start).Round(time.Second))
+			if s.workers != nil {
+				if extra := workerSpinnerSuffix(s.workers(), termWidth(os.Stdout.Fd())); extra != "" {
+					line += dim + extra + reset
+				}
+			}
+			fmt.Printf("\r\033[K%s", line)
 		}
 		draw(0) // show immediately; a blank first 100ms looks like a hang
 		for i := 1; ; i++ {
@@ -230,7 +239,10 @@ flags:
 	if cfg.MaxIters > 0 {
 		ag.MaxIters = cfg.MaxIters
 	}
-	ag.Spinner = &spinner{enabled: isTerminal(os.Stdout)}
+	ag.Spinner = &spinner{
+		enabled: isTerminal(os.Stdout),
+		workers: coord.List,
+	}
 	stdin := &lineReader{in: bufio.NewReader(os.Stdin), history: loadHistory()}
 
 	// Let interactive commands ask the user a yes/no question through the
@@ -309,8 +321,8 @@ flags:
 
 	// Session persistence: every completed turn is written to
 	// ~/.cubcoder/sessions/<id>.json so the conversation survives exit and can
-	// be picked up with -continue / -resume. Worker agents are not persisted;
-	// their work lives on their branches.
+	// be picked up with -continue / -resume. Worker logs ride the session too
+	// (as stopped snapshots); their work lives on their branches.
 	saving := !*noSave && os.Getenv("CUBCODER_NO_SAVE") == ""
 	sess := session.New(cwd, cfg.Model)
 	if *contFlag || *resumeID != "" {
@@ -326,6 +338,9 @@ flags:
 		}
 		ag.Restore(loaded.Messages)
 		sess = loaded
+		if n := coord.Restore(loaded.Workers); n > 0 {
+			fmt.Printf("%srestored %d worker log(s) — /agents to list, /agent <id> for a log%s\n", dim, n, reset)
+		}
 		if loaded.Cwd != cwd {
 			fmt.Fprintf(os.Stderr, "%swarning: session %s was recorded in %s; relative paths in it may not match this directory%s\n", yellow, loaded.ID, loaded.Cwd, reset)
 		}
@@ -337,6 +352,7 @@ flags:
 		}
 		sess.Model = cfg.Model
 		sess.Messages = ag.Messages()
+		sess.Workers = coord.Records()
 		if err := sess.Save(); err != nil {
 			fmt.Fprintf(os.Stderr, "%swarning: session not saved: %v%s\n", yellow, err, reset)
 		}
@@ -380,7 +396,7 @@ flags:
 	hot := false // tracks whether we've already warned about a near-full context
 	for {
 		used, window := ag.ContextUsage()
-		line, err := stdin.ReadLine(replPrompt(used, window))
+		line, err := stdin.ReadLine(replPrompt(used, window, coord.Count()))
 		if errors.Is(err, errEsc) {
 			continue // Esc at an empty prompt: nothing to interrupt, just reprompt
 		}
@@ -426,6 +442,9 @@ flags:
 			persist() // don't lose the conversation we're leaving
 			ag.Restore(loaded.Messages)
 			sess = loaded
+			if n := coord.Restore(loaded.Workers); n > 0 {
+				fmt.Printf("%srestored %d worker log(s)%s\n", dim, n, reset)
+			}
 			fmt.Printf("%sresumed session %s — %s (%d messages, last active %s)%s\n", dim, loaded.ID, loaded.Title, len(loaded.Messages)-1, ago(loaded.Updated), reset)
 			continue
 		case line == "/compact":

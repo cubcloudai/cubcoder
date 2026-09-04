@@ -116,6 +116,15 @@ func TestDelegateWaitCommit(t *testing.T) {
 		t.Errorf("branch %s missing worker commit; log:\n%s", s.Branch, out)
 	}
 
+	if !strings.Contains(s.LastLine, "write_file") || strings.Contains(s.LastLine, `"path"`) {
+		t.Errorf("lastLine should be a brief tool line, got %q", s.LastLine)
+	}
+
+	recs := c.Records()
+	if len(recs) != 1 || recs[0].Status != orchestrator.StatusDone || recs[0].Log == "" {
+		t.Fatalf("Records = %+v", recs)
+	}
+
 	// Cleanup removes the worktree and branch.
 	c.Cleanup()
 	if _, err := os.Stat(s.Worktree); !os.IsNotExist(err) {
@@ -202,5 +211,35 @@ func TestWorkerCannotWriteOutsideWorktree(t *testing.T) {
 	}
 	if !strings.Contains(log, "outside the working directory") {
 		t.Errorf("worker log should report the jail; got:\n%s", log)
+	}
+}
+
+func TestRestoreWorkers(t *testing.T) {
+	repo := gitInit(t)
+	c := orchestrator.New(repo, func(string) (*agent.Agent, error) {
+		t.Fatal("restore must not spawn a new agent")
+		return nil, nil
+	})
+	n := c.Restore([]orchestrator.Record{
+		{ID: "w3", Name: "old", Task: "t", Status: orchestrator.StatusRunning, Log: "hello from w3"},
+		{ID: "w1", Name: "done", Task: "t", Status: orchestrator.StatusDone, Log: "done log"},
+	})
+	if n != 2 {
+		t.Fatalf("Restore added %d, want 2", n)
+	}
+	s, ok := c.Get("w3")
+	if !ok || s.Status != orchestrator.StatusStopped {
+		t.Fatalf("running record must restore as stopped: %+v", s)
+	}
+	log, ok := c.Log("w3")
+	if !ok || log != "hello from w3" {
+		t.Fatalf("log = %q", log)
+	}
+	// Existing ID is left alone.
+	if n := c.Restore([]orchestrator.Record{{ID: "w3", Log: "replaced"}}); n != 0 {
+		t.Fatalf("duplicate restore added %d", n)
+	}
+	if log, _ := c.Log("w3"); log != "hello from w3" {
+		t.Fatalf("existing worker was overwritten: %q", log)
 	}
 }

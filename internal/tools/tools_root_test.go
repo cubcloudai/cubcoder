@@ -217,6 +217,12 @@ func TestRootedToolsRefuseEscape(t *testing.T) {
 	if _, err := ef.Run(context.Background(), `{"path":"../secret.txt","search":"classified","replace":"pwned"}`); err == nil {
 		t.Error("edit_file of ../ must fail")
 	}
+
+	ap, _ := r.Get("apply_patch")
+	_, err := ap.Run(context.Background(), `{"patch":"*** Update File: ../secret.txt\n@@\n-classified\n+pwned\n"}`)
+	if err == nil {
+		t.Error("apply_patch of ../ must fail")
+	}
 }
 
 func TestLeadUnrootedStillAllowsAbsolute(t *testing.T) {

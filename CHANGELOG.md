@@ -3,6 +3,37 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- `apply_patch` tool. One call updates several places or several files, in the
+  `*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:`
+  format or a standard unified diff. Hunk matching is whitespace- and
+  indent-tolerant, strips `read_file` line-number prefixes and code fences,
+  and refuses ambiguous hunks. Planning happens before any write, so a failed
+  hunk leaves every file untouched; a hunk whose result is already in the file
+  is reported as already applied. The approval preview renders each file's
+  diff. Worker paths are jailed like the other file tools. The system prompt
+  now steers models to `apply_patch` for edits and `edit_file` for a single
+  snippet.
+- `edit_file` gains `replace_all` and the same tolerant matching as patches:
+  exact first, then trailing-whitespace, then indent (the replacement is
+  re-indented to match the file). A miss reports up to three nearby lines
+  containing the first search line.
+- Worker logs persist with the session. `/agents`, `/agent <id>`, and
+  `read_agent_log` work after `-continue` / `-resume`; workers that were still
+  running when the session ended show as stopped. Logs are capped at 64 KiB
+  each (middle elided).
+- Running workers show on the lead's spinner line (`w1 → run_command go test`)
+  and the prompt carries a `2w` count while workers exist.
+
+### Changed
+- Spawned commands and `git_diff` run with `PAGER`, `GIT_PAGER`, `GH_PAGER`,
+  `MANPAGER`, and `SYSTEMD_PAGER` set to `cat` and `LESS=FRX`, so `git log`
+  or `man` in an interactive `run_command` no longer waits on `q`.
+- Worker log tool-call lines show the path, command, or pattern instead of
+  truncated JSON.
+
 ## [0.1.19] - 2026-08-30
 
 ### Added

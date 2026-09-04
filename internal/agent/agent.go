@@ -17,7 +17,7 @@ import (
 
 const SystemPrompt = `You are cubcoder, a coding assistant running locally in the user's working directory.
 
-You have tools to read, search, write, and edit files and to run shell commands. They operate on the user's real files in the current directory. Use read_file and search_code to understand the code before changing it. Prefer edit_file over write_file for changes to existing files. Run commands to build and test your work.
+You have tools to read, search, write, and edit files and to run shell commands. They operate on the user's real files in the current directory. Use read_file and search_code to understand the code before changing it. Prefer apply_patch for edits to existing files — one patch can update several places or files, and matching is whitespace-tolerant. Use edit_file for a single snippet. Prefer either over write_file for existing files. Run commands to build and test your work.
 
 Rules:
 - Do not invent file contents or command output. Use the tools and read the real results.
@@ -502,7 +502,7 @@ func flatten(rounds [][]provider.Message) []provider.Message {
 // tool-result pairing, so both wire formats stay valid.
 //
 // A read is stale when a later read_file call re-read the same path and range,
-// or a later write_file replaced the file outright (the write call's own
+// or a later write_file / apply_patch replaced the file (the call's own
 // arguments carry the newer content). edit_file does not evict: it changes one
 // span, and the model still works from the rest of the old read. A write_file
 // that was denied or failed evicts too — the stub's remedy (re-read the file)
@@ -546,19 +546,29 @@ func (a *Agent) evictStaleReads() (elided int) {
 	}
 
 	// Walk newest → oldest: the first sighting of a (path, range) is the copy
-	// to keep; anything older it shadows is stale. A write_file marks its path
-	// so every earlier read of it is stale regardless of range.
+	// to keep; anything older it shadows is stale. A write_file or apply_patch
+	// marks its path so every earlier read of it is stale regardless of range.
 	seen := map[readArgs]bool{}
 	written := map[string]bool{}
 	for i := len(a.messages) - 1; i >= 0; i-- {
 		m := &a.messages[i]
 		for _, tc := range m.ToolCalls {
-			if tc.Name == "write_file" {
+			switch tc.Name {
+			case "write_file":
 				var wa struct {
 					Path string `json:"path"`
 				}
 				if json.Unmarshal([]byte(tc.Args), &wa) == nil && wa.Path != "" {
 					written[wa.Path] = true
+				}
+			case "apply_patch":
+				var pa struct {
+					Patch string `json:"patch"`
+				}
+				if json.Unmarshal([]byte(tc.Args), &pa) == nil {
+					for _, p := range tools.PatchPaths(pa.Patch) {
+						written[p] = true
+					}
 				}
 			}
 		}

@@ -235,6 +235,7 @@ func newRegistry(root string, con *Console) *Registry {
 	r.register(webSearch())
 	r.register(fetchURL())
 	r.register(writeFile(root))
+	r.register(applyPatch(root))
 	r.register(editFile(root))
 	r.register(runCommand(root, con))
 	return r
@@ -573,6 +574,7 @@ func gitDiff(root string) *Tool {
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "git", cmdArgs...)
 			cmd.Dir = root // diff this agent's working directory (its worktree)
+			cmd.Env = commandEnv()
 			out, err := cmd.CombinedOutput()
 			if err != nil && len(out) == 0 {
 				if ctx.Err() != nil {
@@ -801,18 +803,20 @@ func writeFile(root string) *Tool {
 func editFile(root string) *Tool {
 	return &Tool{
 		Name:        "edit_file",
-		Description: "Replace an exact, unique snippet in a file. 'search' must match exactly once.",
+		Description: "Replace a snippet in a file. Prefer apply_patch for multi-hunk or multi-file edits. Matching is unique by default and tolerates whitespace, indent, and read_file line-number prefixes. Set replace_all=true to replace every match.",
 		Mutating:    true,
 		Parameters: obj(map[string]any{
-			"path":    str("file path, relative to the working directory (or absolute inside it)"),
-			"search":  str("exact text to find (must be unique in the file)"),
-			"replace": str("replacement text"),
+			"path":        str("file path, relative to the working directory (or absolute inside it)"),
+			"search":      str("text to find"),
+			"replace":     str("replacement text"),
+			"replace_all": map[string]any{"type": "boolean", "description": "replace every match instead of requiring a unique one"},
 		}, "path", "search", "replace"),
 		Run: func(_ context.Context, args string) (string, error) {
 			var a struct {
-				Path    string `json:"path"`
-				Search  string `json:"search"`
-				Replace string `json:"replace"`
+				Path       string `json:"path"`
+				Search     string `json:"search"`
+				Replace    string `json:"replace"`
+				ReplaceAll bool   `json:"replace_all"`
 			}
 			if err := parse(args, &a); err != nil {
 				return "", err
@@ -825,19 +829,17 @@ func editFile(root string) *Tool {
 			if err != nil {
 				return "", err
 			}
-			content := string(data)
-			n := strings.Count(content, a.Search)
-			if n == 0 {
-				return "", fmt.Errorf("search text not found in %s", a.Path)
+			updated, n, err := replaceSpan(string(data), a.Search, a.Replace, a.ReplaceAll)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", a.Path, err)
 			}
-			if n > 1 {
-				return "", fmt.Errorf("search text matches %d places in %s; add context to make it unique", n, a.Path)
-			}
-			updated := strings.Replace(content, a.Search, a.Replace, 1)
 			if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("edited %s", a.Path), nil
+			if n == 1 {
+				return fmt.Sprintf("edited %s", a.Path), nil
+			}
+			return fmt.Sprintf("edited %s (%d replacements)", a.Path, n), nil
 		},
 	}
 }
@@ -908,12 +910,53 @@ func runCommand(root string, con *Console) *Tool {
 	}
 }
 
+// commandEnv is the environment every spawned command (and git_diff) inherits.
+// Interactive run_command attaches a real pty, so git/man/systemctl see a
+// terminal and launch $PAGER (usually less) — the user then has to press q
+// before the tool returns. Force cat (and LESS=FRX as a backstop if less is
+// still invoked) so existing-info commands dump and exit. Parent PAGER /
+// GIT_PAGER values are stripped so they cannot win.
+func commandEnv() []string {
+	override := map[string]string{
+		"PAGER":         "cat",
+		"GIT_PAGER":     "cat",
+		"GH_PAGER":      "cat",
+		"MANPAGER":      "cat",
+		"SYSTEMD_PAGER": "cat",
+		"AWS_PAGER":     "",
+		"LESS":          "FRX",
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+len(override))
+	for _, e := range env {
+		key, _, ok := strings.Cut(e, "=")
+		if !ok {
+			out = append(out, e)
+			continue
+		}
+		if _, skip := override[key]; skip {
+			continue
+		}
+		out = append(out, e)
+	}
+	keys := make([]string, 0, len(override))
+	for k := range override {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+override[k])
+	}
+	return out
+}
+
 // runCaptured runs the command non-interactively (stdin is /dev/null) and
 // returns its combined output. This is the default for worker agents and
 // non-tty sessions.
 func runCaptured(ctx context.Context, root, command string, timeout time.Duration) (string, error) {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = root // run in this agent's directory (its worktree)
+	cmd.Env = commandEnv()
 	// Run the command in its own process group and kill the whole group
 	// on timeout. The default cancel kills only sh, leaving its children
 	// (a test runner, a server) alive and holding the output pipes.

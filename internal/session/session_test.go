@@ -3,9 +3,11 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 )
 
@@ -55,6 +57,26 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if _, err := Load("nope"); err == nil {
 		t.Error("expected error for unknown id")
+	}
+}
+
+func TestSaveLoadWorkers(t *testing.T) {
+	setDir(t)
+	s := New("/work/proj", "m1")
+	s.Messages = msgs("delegate the ui")
+	s.Workers = []orchestrator.Record{{
+		ID: "w1", Name: "frontend", Task: "build the ui", Branch: "cubcoder/frontend",
+		Status: orchestrator.StatusDone, Log: "→ write_file web/app.go\nbuilt it",
+	}}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Workers) != 1 || got.Workers[0].ID != "w1" || !strings.Contains(got.Workers[0].Log, "write_file") {
+		t.Fatalf("workers did not round-trip: %+v", got.Workers)
 	}
 }
 

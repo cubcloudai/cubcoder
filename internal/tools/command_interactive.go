@@ -54,6 +54,7 @@ func runInteractive(ctx context.Context, root, command string, con *Console, tim
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = root
+	cmd.Env = commandEnv()
 	// pty.Start adds Setsid+Setctty, so the child's process group id equals its
 	// pid; kill the whole group on timeout, matching runCaptured's behavior.
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

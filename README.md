@@ -165,22 +165,31 @@ The lead drives this through four lead-only tools: `delegate_task(name, task)`
 starts a worker, `wait_for_agents(ids?)` blocks for results, `check_agents()`
 polls status, and `read_agent_log(id)` dumps a worker's log. Workers run silent
 to the terminal (their output goes to per-agent logs); watch them with
-`/agents` and `/agent <id>` between turns.
+`/agents` and `/agent <id>` between turns. While workers run, their last action
+rides the lead's spinner line and the prompt shows a `2w` count. Worker logs are
+saved with the session, so `/agents` and `read_agent_log` still work after a
+resume (workers cut off mid-run show as stopped).
 
 Worktrees live in a temp dir outside the repo and are **not** deleted on exit,
 so work survives on its branch. Run `/agents clean` to remove them. Background
 workers auto-approve their own file writes and commands since they cannot prompt
 interactively; the worktree is their sandbox. File tools (`read_file`,
-`write_file`, `edit_file`, `list_dir`, `search_code`, `git_diff`) refuse any
-path that resolves outside that worktree — `..`, an absolute path elsewhere, or
+`write_file`, `apply_patch`, `edit_file`, `list_dir`, `search_code`, `git_diff`)
+refuse any path that resolves outside that worktree — `..`, an absolute path elsewhere, or
 a symlink that leaves the jail. The lead agent (empty root, user-approved) is
 not jailed.
 
 ## Tools
 
 `read_file`, `list_dir`, `search_code` (ripgrep), `git_diff` (read-only),
-`write_file`, `edit_file` (unique search/replace), `run_command` (sh -c, 120s).
-Writes and commands prompt for confirmation unless `-yes`. The lead also gets
+`write_file`, `apply_patch` (multi-hunk, multi-file), `edit_file` (single
+search/replace, `replace_all` optional), `run_command` (sh -c, 120s).
+Writes and commands prompt for confirmation unless `-yes`. Patch hunks and
+`edit_file` searches match whole lines with tolerance for trailing whitespace,
+indent drift, and pasted `read_file` line numbers; a patch is planned in full
+before anything is written, so one bad hunk changes nothing. Commands run with
+`PAGER=cat` (and the git/gh/man/systemd equivalents) so pagers never block a
+tool call. The lead also gets
 the orchestration tools above. Every tool resolves paths against, and runs in,
 its own agent's working directory; a worker's paths are jailed to its worktree
 so auto-approved writes cannot walk out with `..` or an absolute path.
