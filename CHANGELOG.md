@@ -3,6 +3,21 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [Unreleased]
+
+### Added
+- `todo_write` tool and a visible session plan. Multi-step tasks get a
+  checklist (`[ ]` pending, `[~]` in progress, `[x]` done). `/plan <task>`
+  is a read-only turn that writes the plan without touching files;
+  `/go` implements it. `/plan` with no argument prints the list; `/status`
+  shows `2/5 done`. The plan is stored with the session so it survives
+  resume and compaction. At most one item is in progress.
+- Session checkpoints. Each user turn in a git repo snapshots HEAD and the
+  working tree (tracked + untracked; gitignored files skipped). `/undo`
+  restores the last snapshot — files, HEAD, conversation, and plan —
+  after a confirm; `/rewind` lists them and `/rewind <n>` restores an
+  earlier one. Newest 20 are kept. A merge in progress is refused.
+
 ## [0.1.20] - 2026-09-03
 
 ### Added

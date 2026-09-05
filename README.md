@@ -67,6 +67,10 @@ mid-run.
 |------------------|-----------------------------------------------------|
 | `/reset`         | clear the conversation                              |
 | `/compact`       | shrink the conversation now: evict stale reads, summarize old turns |
+| `/plan [task]`   | show the plan, or outline steps without editing files |
+| `/go`            | implement the current plan                          |
+| `/undo`          | restore files and conversation to the last checkpoint |
+| `/rewind [n]`    | list checkpoints, or restore checkpoint n           |
 | `/model [name]`  | show or switch the model mid-session                |
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
@@ -104,6 +108,21 @@ so the model can read any section verbatim with read_file when detail matters.
 The REPL asks before digesting, since it costs one model call per section and
 can take several minutes; `-attach` at launch digests automatically with a
 notice.
+
+At the start of each user turn in a git repo, cubcoder snapshots HEAD plus
+the working tree (tracked and untracked, gitignored files skipped) onto a
+ref under `refs/cubcoder/cp/`. `/undo` restores the last snapshot — files,
+HEAD, the conversation, and the plan — after a confirm; `/rewind` lists
+them and `/rewind 3` restores an earlier one. The newest 20 snapshots are
+kept. A merge in progress is refused so a half-merged worker branch is not
+clobbered. Checkpoints are per session and survive `-continue` / `/resume`
+as long as git still has the objects.
+
+`/plan <task>` is a read-only turn: mutating tools (`write_file`,
+`edit_file`, `apply_patch`, `run_command`, `delegate_task`, `wait_for_agents`)
+are hidden, and the model writes a checklist with `todo_write` then stops.
+`/go` (or any following message) implements that plan. `/plan` with no
+argument prints the current checklist; `/status` shows `2/5 done`.
 
 Every completed turn is saved to `~/.cubcoder/sessions/<id>.json` (mode
 `0600`, since transcripts contain your code), so a session survives exit, a
@@ -183,7 +202,8 @@ not jailed.
 
 `read_file`, `list_dir`, `search_code` (ripgrep), `git_diff` (read-only),
 `write_file`, `apply_patch` (multi-hunk, multi-file), `edit_file` (single
-search/replace, `replace_all` optional), `run_command` (sh -c, 120s).
+search/replace, `replace_all` optional), `todo_write` (session plan),
+`run_command` (sh -c, 120s).
 Writes and commands prompt for confirmation unless `-yes`. Patch hunks and
 `edit_file` searches match whole lines with tolerance for trailing whitespace,
 indent drift, and pasted `read_file` line numbers; a patch is planned in full
@@ -218,6 +238,7 @@ scope).
 | `internal/tools`           | local coding tools                        |
 | `internal/config`          | flag/env config resolution                |
 | `internal/session`         | saved sessions (~/.cubcoder/sessions)     |
+| `internal/checkpoint`      | git snapshots for `/undo` / `/rewind`     |
 
 ## Design notes
 

@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"cubcoder/internal/agent"
 	"cubcoder/internal/orchestrator"
+	"cubcoder/internal/session"
 	"cubcoder/internal/tools"
 )
 
@@ -156,6 +158,23 @@ func toolCallSummary(name, args string) string {
 		ids := jsonStringList(args, "ids")
 		return strings.Join(ids, ", ")
 	case "check_agents":
+		return ""
+	case "todo_write":
+		obj := jsonObject(args)
+		if obj == nil {
+			return ""
+		}
+		arr, _ := obj["todos"].([]any)
+		if len(arr) == 1 {
+			if m, ok := arr[0].(map[string]any); ok {
+				if s, ok := m["content"].(string); ok && s != "" {
+					return s
+				}
+			}
+		}
+		if arr != nil {
+			return fmt.Sprintf("%d items", len(arr))
+		}
 		return ""
 	}
 	s := strings.TrimSpace(args)
@@ -491,12 +510,62 @@ func (t *turnUI) onToolCall(name, args string) {
 	t.afterTool = true
 }
 
-func (t *turnUI) onToolResult(_ string, result string) {
+func (t *turnUI) onToolResult(name, result string) {
+	if name == "todo_write" && !isToolError(result) {
+		for _, line := range strings.Split(strings.TrimRight(result, "\n"), "\n") {
+			fmt.Printf("%s  %s%s\n", dim, line, reset)
+		}
+		return
+	}
 	width := termWidth(os.Stdout.Fd())
 	if width <= 0 {
 		width = 120
 	}
 	fmt.Print(formatToolResult(result, width))
+}
+
+func formatPlan(todos []agent.Todo) string {
+	if len(todos) == 0 {
+		return dim + "no plan yet — /plan <task> to write one" + reset + "\n"
+	}
+	var b strings.Builder
+	for _, t := range todos {
+		color := dim
+		mark := "[ ]"
+		switch t.Status {
+		case agent.TodoInProgress:
+			color, mark = cyan, "[~]"
+		case agent.TodoCompleted:
+			mark = "[x]"
+		case agent.TodoCancelled:
+			mark = "[-]"
+		}
+		fmt.Fprintf(&b, "%s  %s %s %s%s\n", color, mark, t.ID, t.Content, reset)
+	}
+	return b.String()
+}
+
+func formatCheckpoints(cps []session.Checkpoint) string {
+	if len(cps) == 0 {
+		return dim + "no checkpoints yet — they are taken at the start of each turn in a git repo" + reset + "\n"
+	}
+	var b strings.Builder
+	for _, cp := range cps {
+		head := cp.Head
+		if len(head) > 7 {
+			head = head[:7]
+		}
+		prompt := cp.Prompt
+		if prompt == "" {
+			prompt = "(untitled)"
+		}
+		fmt.Fprintf(&b, "  %s%3d%s  %s  %s %-9s %2d msgs  %s\n",
+			cyan, cp.N, reset, dim, head, cp.Branch, cp.Messages, reset)
+		fmt.Fprintf(&b, "      %s\n", prompt)
+	}
+	fmt.Fprintf(&b, "%s/undo restores #%d; /rewind <n> restores an earlier one%s\n",
+		dim, cps[len(cps)-1].N, reset)
+	return b.String()
 }
 
 func (t *turnUI) printFooter(elapsed time.Duration, before, after, window int) {

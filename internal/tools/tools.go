@@ -242,8 +242,10 @@ func newRegistry(root string, con *Console) *Registry {
 }
 
 func (r *Registry) register(t *Tool) {
+	if _, exists := r.tools[t.Name]; !exists {
+		r.order = append(r.order, t.Name)
+	}
 	r.tools[t.Name] = t
-	r.order = append(r.order, t.Name)
 }
 
 // Register adds a tool to the registry. Used to attach tools built outside this

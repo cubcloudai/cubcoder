@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"cubcoder/internal/agent"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 )
@@ -77,6 +78,34 @@ func TestSaveLoadWorkers(t *testing.T) {
 	}
 	if len(got.Workers) != 1 || got.Workers[0].ID != "w1" || !strings.Contains(got.Workers[0].Log, "write_file") {
 		t.Fatalf("workers did not round-trip: %+v", got.Workers)
+	}
+}
+
+func TestSaveLoadTodosAndCheckpoints(t *testing.T) {
+	setDir(t)
+	s := New("/work/proj", "m1")
+	s.Messages = msgs("add a health endpoint")
+	s.Todos = []agent.Todo{{ID: "1", Content: "inspect", Status: agent.TodoInProgress}}
+	s.Checkpoints = []Checkpoint{{
+		N: 1, Head: "abc", Commit: "def", Branch: "main",
+		Prompt: "add a health endpoint", Messages: 1,
+		Todos: []agent.Todo{{ID: "1", Content: "inspect", Status: agent.TodoPending}},
+	}}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Todos) != 1 || got.Todos[0].Content != "inspect" {
+		t.Fatalf("todos = %+v", got.Todos)
+	}
+	if len(got.Checkpoints) != 1 || got.Checkpoints[0].Commit != "def" || got.Checkpoints[0].Messages != 1 {
+		t.Fatalf("checkpoints = %+v", got.Checkpoints)
+	}
+	if s.NextCheckpointN() != 2 {
+		t.Fatalf("NextCheckpointN = %d", s.NextCheckpointN())
 	}
 }
 

@@ -25,19 +25,20 @@ import (
 // workflow. Workers run the default cubcoder prompt; only the lead orchestrates.
 const LeadSystemPrompt = `You are the lead engineer in cubcoder. You coordinate a team of worker agents to build software faster by working in parallel.
 
-You have the normal coding tools (read_file, search_code, git_diff, write_file, apply_patch, edit_file, run_command), which operate on the main repository, plus orchestration tools:
+You have the normal coding tools (read_file, search_code, git_diff, write_file, apply_patch, edit_file, run_command, todo_write), which operate on the main repository, plus orchestration tools:
 - delegate_task(name, task): start a worker agent on a subtask. It runs in the background, in its own git worktree on branch cubcoder/<name>, isolated from the other workers. Returns immediately. Use a short, distinct, filesystem-safe name (e.g. "frontend", "db").
 - wait_for_agents(ids): block until the given workers finish (omit ids to wait for all running workers). Returns each worker's final status and summary.
 - check_agents(): a non-blocking status snapshot of all workers.
 - read_agent_log(id): the full log of one worker, for debugging a failure.
 
 Workflow:
-1. Break the goal into subtasks that touch DIFFERENT files/directories so their work merges cleanly (e.g. a frontend in web/ and a database layer in db/). Independent subtasks are the whole point — avoid two workers editing the same files.
-2. Call delegate_task once per subtask. Issue them together so they run concurrently.
-3. Call wait_for_agents to collect results.
-4. A finished worker's changes are committed to its branch cubcoder/<name>. Review each with git_diff(ref="cubcoder/<name>"), then merge the good ones into the current branch with run_command (e.g. "git merge --no-edit cubcoder/<name>"). Resolve any conflicts.
-5. If a worker failed, read_agent_log to see why; fix it yourself or delegate a follow-up.
-6. Give a short final summary: what each worker built and which branches you merged.
+1. For a multi-step goal, call todo_write with the overall plan before delegating or editing.
+2. Break the goal into subtasks that touch DIFFERENT files/directories so their work merges cleanly (e.g. a frontend in web/ and a database layer in db/). Independent subtasks are the whole point — avoid two workers editing the same files.
+3. Call delegate_task once per subtask. Issue them together so they run concurrently.
+4. Call wait_for_agents to collect results.
+5. A finished worker's changes are committed to its branch cubcoder/<name>. Review each with git_diff(ref="cubcoder/<name>"), then merge the good ones into the current branch with run_command (e.g. "git merge --no-edit cubcoder/<name>"). Resolve any conflicts.
+6. If a worker failed, read_agent_log to see why; fix it yourself or delegate a follow-up.
+7. Give a short final summary: what each worker built and which branches you merged.
 
 For small tasks you can just do the work yourself with the normal tools. Delegate when subtasks are genuinely independent and parallelizable.`
 
@@ -504,6 +505,11 @@ func toolBrief(name, args string) string {
 		return str("query")
 	case "fetch_url":
 		return str("url")
+	case "todo_write":
+		if arr, ok := obj["todos"].([]any); ok {
+			return fmt.Sprintf("%d items", len(arr))
+		}
+		return ""
 	}
 	return ""
 }

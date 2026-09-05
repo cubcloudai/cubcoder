@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"cubcoder/internal/agent"
 	"cubcoder/internal/orchestrator"
+	"cubcoder/internal/session"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -36,12 +38,42 @@ func TestToolCallSummary(t *testing.T) {
 		{"read_agent_log", `{"id":"w1"}`, "w1"},
 		{"wait_for_agents", `{"ids":["w1","w2"]}`, "w1, w2"},
 		{"check_agents", `{}`, ""},
+		{"todo_write", `{"todos":[{"id":"1","content":"inspect the router","status":"pending"}]}`, "inspect the router"},
+		{"todo_write", `{"todos":[{"id":"1","content":"a","status":"pending"},{"id":"2","content":"b","status":"pending"}]}`, "2 items"},
 		{"write_file", `{}`, ""},
 	}
 	for _, c := range cases {
 		if got := toolCallSummary(c.name, c.args); got != c.want {
 			t.Errorf("%s %s: got %q want %q", c.name, c.args, got, c.want)
 		}
+	}
+}
+
+func TestFormatPlan(t *testing.T) {
+	empty := stripANSI(formatPlan(nil))
+	if !strings.Contains(empty, "no plan yet") {
+		t.Fatalf("empty: %q", empty)
+	}
+	s := stripANSI(formatPlan([]agent.Todo{
+		{ID: "1", Content: "inspect", Status: agent.TodoCompleted},
+		{ID: "2", Content: "edit", Status: agent.TodoInProgress},
+	}))
+	if !strings.Contains(s, "[x] 1 inspect") || !strings.Contains(s, "[~] 2 edit") {
+		t.Fatalf("got %q", s)
+	}
+}
+
+func TestFormatCheckpoints(t *testing.T) {
+	empty := stripANSI(formatCheckpoints(nil))
+	if !strings.Contains(empty, "no checkpoints yet") {
+		t.Fatalf("empty: %q", empty)
+	}
+	s := stripANSI(formatCheckpoints([]session.Checkpoint{
+		{N: 1, Head: "abcdef0", Branch: "main", Prompt: "add health", Messages: 1},
+		{N: 2, Head: "1234567", Branch: "main", Prompt: "add tests", Messages: 5},
+	}))
+	if !strings.Contains(s, "add health") || !strings.Contains(s, "/undo restores #2") {
+		t.Fatalf("got %q", s)
 	}
 }
 

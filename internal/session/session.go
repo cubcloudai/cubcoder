@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"cubcoder/internal/agent"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 )
@@ -37,6 +38,40 @@ type Session struct {
 	// /agents and read_agent_log still work after resume. Running workers
 	// are saved as stopped.
 	Workers []orchestrator.Record `json:"workers,omitempty"`
+	// Todos is the session plan (todo_write). Survives resume independently
+	// of the transcript, so compaction cannot drop it.
+	Todos []agent.Todo `json:"todos,omitempty"`
+	// Checkpoints are git snapshots taken at the start of each user turn,
+	// so /undo can restore the tree and the conversation together.
+	Checkpoints []Checkpoint `json:"checkpoints,omitempty"`
+}
+
+// Checkpoint is one git snapshot plus the conversation/plan state at the
+// moment it was taken (before the user turn that follows it).
+type Checkpoint struct {
+	N        int          `json:"n"`
+	Created  time.Time    `json:"created"`
+	Head     string       `json:"head"`
+	Commit   string       `json:"commit"`
+	Branch   string       `json:"branch"`
+	Repo     string       `json:"repo,omitempty"`
+	Prompt   string       `json:"prompt,omitempty"`
+	Messages int          `json:"messages"`
+	Todos    []agent.Todo `json:"todos,omitempty"`
+}
+
+// CheckpointKeep is how many git snapshots a session retains.
+const CheckpointKeep = 20
+
+// NextCheckpointN is one past the highest existing checkpoint number.
+func (s *Session) NextCheckpointN() int {
+	n := 0
+	for _, cp := range s.Checkpoints {
+		if cp.N > n {
+			n = cp.N
+		}
+	}
+	return n + 1
 }
 
 // keep is how many sessions are retained on disk; the oldest beyond it are

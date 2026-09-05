@@ -22,6 +22,7 @@ import (
 
 	"cubcoder/internal/agent"
 	"cubcoder/internal/banner"
+	"cubcoder/internal/checkpoint"
 	"cubcoder/internal/config"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
@@ -321,8 +322,9 @@ flags:
 
 	// Session persistence: every completed turn is written to
 	// ~/.cubcoder/sessions/<id>.json so the conversation survives exit and can
-	// be picked up with -continue / -resume. Worker logs ride the session too
-	// (as stopped snapshots); their work lives on their branches.
+	// be picked up with -continue / -resume. Worker logs, the plan, and git
+	// checkpoint metadata ride the session too; worker work lives on its
+	// branches, file rewind uses the git refs under refs/cubcoder/cp/.
 	saving := !*noSave && os.Getenv("CUBCODER_NO_SAVE") == ""
 	sess := session.New(cwd, cfg.Model)
 	if *contFlag || *resumeID != "" {
@@ -337,6 +339,7 @@ flags:
 			os.Exit(1)
 		}
 		ag.Restore(loaded.Messages)
+		ag.SetTodos(loaded.Todos)
 		sess = loaded
 		if n := coord.Restore(loaded.Workers); n > 0 {
 			fmt.Printf("%srestored %d worker log(s) — /agents to list, /agent <id> for a log%s\n", dim, n, reset)
@@ -353,6 +356,7 @@ flags:
 		sess.Model = cfg.Model
 		sess.Messages = ag.Messages()
 		sess.Workers = coord.Records()
+		sess.Todos = ag.Todos()
 		if err := sess.Save(); err != nil {
 			fmt.Fprintf(os.Stderr, "%swarning: session not saved: %v%s\n", yellow, err, reset)
 		}
@@ -370,7 +374,9 @@ flags:
 
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
-		run(ag, stdin, ui, strings.Join(args, " "))
+		prompt := strings.Join(args, " ")
+		snapshotTurn(sess, cwd, prompt, ag)
+		run(ag, stdin, ui, prompt)
 		persist()
 		reportExit(coord)
 		return
@@ -441,6 +447,7 @@ flags:
 			}
 			persist() // don't lose the conversation we're leaving
 			ag.Restore(loaded.Messages)
+			ag.SetTodos(loaded.Todos)
 			sess = loaded
 			if n := coord.Restore(loaded.Workers); n > 0 {
 				fmt.Printf("%srestored %d worker log(s)%s\n", dim, n, reset)
@@ -596,6 +603,61 @@ flags:
 				fmt.Println(dim + "stopping " + id + "…" + reset)
 			}
 			continue
+		case line == "/plan":
+			fmt.Print(formatPlan(ag.Todos()))
+			continue
+		case strings.HasPrefix(line, "/plan "):
+			task := strings.TrimSpace(strings.TrimPrefix(line, "/plan "))
+			if task == "" {
+				fmt.Print(formatPlan(ag.Todos()))
+				continue
+			}
+			snapshotTurn(sess, cwd, task, ag)
+			runTurn(ag, stdin, ui, func(ctx context.Context) error {
+				return ag.RunPlan(ctx, task)
+			})
+			persist()
+			fmt.Println(dim + "plan mode — files unchanged. /go to implement, or send a message." + reset)
+			hot = warnHeadroom(ag, hot)
+			continue
+		case line == "/go":
+			if len(ag.Todos()) == 0 {
+				fmt.Println(dim + "no plan yet — /plan <task> to write one" + reset)
+				continue
+			}
+			snapshotTurn(sess, cwd, "implement the plan", ag)
+			run(ag, stdin, ui, agent.GoPrompt)
+			persist()
+			hot = warnHeadroom(ag, hot)
+			continue
+		case line == "/undo":
+			if len(sess.Checkpoints) == 0 {
+				fmt.Println(dim + "no checkpoints yet — they are taken at the start of each turn in a git repo" + reset)
+				continue
+			}
+			n := sess.Checkpoints[len(sess.Checkpoints)-1].N
+			if err := rewindTo(stdin, sess, ag, cwd, n); err != nil {
+				fmt.Printf("%s%v%s\n", red, err, reset)
+			} else {
+				persist()
+			}
+			continue
+		case line == "/rewind":
+			fmt.Print(formatCheckpoints(sess.Checkpoints))
+			continue
+		case strings.HasPrefix(line, "/rewind "):
+			arg := strings.TrimSpace(strings.TrimPrefix(line, "/rewind "))
+			n, err := strconv.Atoi(arg)
+			if err != nil {
+				fmt.Printf("%s/rewind needs a checkpoint number (see /rewind)%s\n", red, reset)
+				continue
+			}
+			if err := rewindTo(stdin, sess, ag, cwd, n); err != nil {
+				fmt.Printf("%s%v%s\n", red, err, reset)
+			} else {
+				persist()
+			}
+			continue
 		case line == "/status":
 			printStatus(ag, cfg, coord)
 			if saving {
@@ -605,9 +667,10 @@ flags:
 			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /status        model, context usage, session id, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
+		snapshotTurn(sess, cwd, line, ag)
 		run(ag, stdin, ui, line)
 		persist()
 		hot = warnHeadroom(ag, hot)
@@ -861,6 +924,17 @@ func printStatus(ag *agent.Agent, cfg config.Config, c *orchestrator.Coordinator
 		fmt.Printf("%scontext  ~%s tokens (window unknown)%s\n", dim, commas(used), reset)
 	}
 	fmt.Printf("%shistory  %d messages%s\n", dim, ag.MessageCount(), reset)
+	if todos := ag.Todos(); len(todos) == 0 {
+		fmt.Printf("%splan     none%s\n", dim, reset)
+	} else {
+		done := 0
+		for _, t := range todos {
+			if t.Status == agent.TodoCompleted {
+				done++
+			}
+		}
+		fmt.Printf("%splan     %d/%d done  (/plan to view)%s\n", dim, done, len(todos), reset)
+	}
 	if atts := ag.Attachments(); len(atts) > 0 {
 		names := make([]string, len(atts))
 		for i, at := range atts {
@@ -1117,6 +1191,12 @@ var activeEsc *escWatcher
 var activeCancel context.CancelFunc
 
 func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) {
+	runTurn(ag, in, ui, func(ctx context.Context) error {
+		return ag.Run(ctx, input)
+	})
+}
+
+func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Context) error) {
 	ctx := context.Background()
 	// Esc-to-interrupt needs the raw-mode REPL: off a tty (one-shot, piped)
 	// there is no live keystroke stream to watch, and Ctrl-C already covers
@@ -1140,7 +1220,7 @@ func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) {
 	}
 	before, window := ag.ContextUsage()
 	start := time.Now()
-	err := ag.Run(ctx, input)
+	err := fn(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Println(dim + "(interrupted — conversation kept; send a new message to continue)" + reset)
@@ -1152,6 +1232,101 @@ func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) {
 		after, _ := ag.ContextUsage()
 		ui.printFooter(time.Since(start), before, after, window)
 	}
+}
+
+func snapshotTurn(sess *session.Session, cwd, prompt string, ag *agent.Agent) {
+	if sess == nil || !checkpoint.IsRepo(cwd) {
+		return
+	}
+	n := sess.NextCheckpointN()
+	snap, err := checkpoint.Take(cwd, checkpoint.Ref(sess.ID, n), "cubcoder checkpoint")
+	if err != nil {
+		if !errors.Is(err, checkpoint.ErrNotRepo) {
+			fmt.Fprintf(os.Stderr, "%swarning: checkpoint not saved: %v%s\n", yellow, err, reset)
+		}
+		return
+	}
+	sess.Checkpoints = append(sess.Checkpoints, session.Checkpoint{
+		N: n, Created: time.Now(),
+		Head: snap.Head, Commit: snap.Commit, Branch: snap.Branch, Repo: snap.Repo,
+		Prompt:   clipPrompt(prompt),
+		Messages: ag.MessageCount(),
+		Todos:    ag.Todos(),
+	})
+	for len(sess.Checkpoints) > session.CheckpointKeep {
+		old := sess.Checkpoints[0]
+		checkpoint.DeleteRef(cwd, checkpoint.Ref(sess.ID, old.N))
+		sess.Checkpoints = sess.Checkpoints[1:]
+	}
+}
+
+func rewindTo(in *lineReader, sess *session.Session, ag *agent.Agent, cwd string, n int) error {
+	var cp *session.Checkpoint
+	for i := range sess.Checkpoints {
+		if sess.Checkpoints[i].N == n {
+			cp = &sess.Checkpoints[i]
+			break
+		}
+	}
+	if cp == nil {
+		return fmt.Errorf("no checkpoint %d (see /rewind)", n)
+	}
+	if top, err := checkpoint.Toplevel(cwd); err == nil && cp.Repo != "" && top != cp.Repo {
+		return fmt.Errorf("checkpoint was taken in %s, not this directory", cp.Repo)
+	}
+	head := cp.Head
+	if len(head) > 7 {
+		head = head[:7]
+	}
+	prompt := cp.Prompt
+	if prompt == "" {
+		prompt = "(untitled)"
+	}
+	q := fmt.Sprintf("restore checkpoint %d (%s)? resets HEAD to %s (%s) and drops later turns",
+		cp.N, prompt, head, cp.Branch)
+	if !askYes(in, q) {
+		fmt.Println(dim + "(rewind cancelled)" + reset)
+		return nil
+	}
+	if err := checkpoint.Restore(cwd, cp.Head, cp.Commit); err != nil {
+		return err
+	}
+	ag.TruncateMessages(cp.Messages)
+	ag.SetTodos(cp.Todos)
+	var kept []session.Checkpoint
+	for _, c := range sess.Checkpoints {
+		if c.N > n {
+			checkpoint.DeleteRef(cwd, checkpoint.Ref(sess.ID, c.N))
+			continue
+		}
+		kept = append(kept, c)
+	}
+	sess.Checkpoints = kept
+	fmt.Printf("%srestored checkpoint %d — %s%s\n", dim, n, prompt, reset)
+	if todos := ag.Todos(); len(todos) > 0 {
+		fmt.Print(formatPlan(todos))
+	}
+	return nil
+}
+
+func askYes(in *lineReader, question string) bool {
+	if in == nil {
+		return false
+	}
+	line, err := in.ReadLine(fmt.Sprintf("%s%s [y/N] %s", green, question, reset))
+	if err != nil {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(line))
+	return s == "y" || s == "yes"
+}
+
+func clipPrompt(s string) string {
+	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	if r := []rune(s); len(r) > 72 {
+		return string(r[:72]) + "…"
+	}
+	return s
 }
 
 // Bracketed-paste control sequences. pasteOn/pasteOff toggle the terminal's

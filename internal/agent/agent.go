@@ -19,6 +19,8 @@ const SystemPrompt = `You are cubcoder, a coding assistant running locally in th
 
 You have tools to read, search, write, and edit files and to run shell commands. They operate on the user's real files in the current directory. Use read_file and search_code to understand the code before changing it. Prefer apply_patch for edits to existing files — one patch can update several places or files, and matching is whitespace-tolerant. Use edit_file for a single snippet. Prefer either over write_file for existing files. Run commands to build and test your work.
 
+For any task with several steps, call todo_write with the plan before mutating files. Mark the current step in_progress and complete items as you finish them. Do not stop calling tools until the plan is done or blocked.
+
 Rules:
 - Do not invent file contents or command output. Use the tools and read the real results.
 - Make minimal, correct changes that match the surrounding code.
@@ -43,6 +45,8 @@ type Agent struct {
 	systemPrompt string
 	messages     []provider.Message
 	attachments  []Attachment // staged documents, consumed by the next Run
+	todos        []Todo
+	planMode     bool // /plan: hide mutating tools for this Run
 
 	// Server-reported token accounting. usageTokens is the exact prompt size of
 	// the last request; usageCovers is how many history messages that request
@@ -130,13 +134,17 @@ func New(p provider.Provider, t *tools.Registry) *Agent {
 // NewWithSystem is New with a caller-supplied system prompt. The lead
 // (orchestrator) and a worker run the same loop with different instructions.
 func NewWithSystem(p provider.Provider, t *tools.Registry, system string) *Agent {
-	return &Agent{
+	a := &Agent{
 		Provider:     p,
 		Tools:        t,
 		MaxIters:     30,
 		systemPrompt: system,
 		messages:     []provider.Message{{Role: "system", Content: system}},
 	}
+	if t != nil {
+		t.Register(todoTool(a))
+	}
+	return a
 }
 
 // Messages returns a copy of the conversation, system prompt included. It is
@@ -158,10 +166,24 @@ func (a *Agent) Restore(msgs []provider.Message) {
 	a.usageCovers = 0
 }
 
+// TruncateMessages keeps the first n messages (including the system prompt)
+// and drops the rest. Used by /undo to rewind the transcript with the tree.
+func (a *Agent) TruncateMessages(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > len(a.messages) {
+		return
+	}
+	a.messages = a.messages[:n]
+	a.usageCovers = 0
+}
+
 // Reset clears the conversation back to a fresh system prompt.
 func (a *Agent) Reset() {
 	a.messages = []provider.Message{{Role: "system", Content: a.systemPrompt}}
 	a.usageCovers = 0
+	a.todos = nil
 }
 
 // inputSize is the size of the conversation as the next request would send it:
@@ -181,7 +203,10 @@ func (a *Agent) inputSize(schemas []provider.ToolSchema) int {
 // context window. window is 0 when the backend's window is unknown. It is the
 // same accounting the loop budgets and compacts against.
 func (a *Agent) ContextUsage() (used, window int) {
-	used = a.inputSize(a.Tools.Schemas())
+	used = a.inputSize(a.schemas())
+	if note := a.planNote(); note != "" {
+		used += provider.EstimateInputTokens([]provider.Message{{Role: "system", Content: note}}, nil)
+	}
 	// Staged attachments haven't entered the history yet but will ride the next
 	// turn; count them so /status and the headroom warning see what's coming.
 	for _, at := range a.attachments {
@@ -201,7 +226,7 @@ func (a *Agent) MessageCount() int { return len(a.messages) }
 func (a *Agent) Run(ctx context.Context, userInput string) error {
 	text, images := a.consumeAttachments(userInput)
 	a.messages = append(a.messages, provider.Message{Role: "user", Content: text, Images: images})
-	schemas := a.Tools.Schemas()
+	schemas := a.schemas()
 
 	for i := 0; i < a.MaxIters; i++ {
 		// Keep the conversation inside the model's window: when input grows past
@@ -229,7 +254,7 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 
 		a.spin("thinking")
 		sent := len(a.messages)
-		resp, err := a.Provider.Chat(ctx, a.messages, schemas, stream)
+		resp, err := a.Provider.Chat(ctx, a.requestMessages(), schemas, stream)
 		a.spinStop() // also covers tool-only turns (no text streamed)
 		if err != nil {
 			return err
@@ -361,7 +386,7 @@ func (a *Agent) maybeCompact(ctx context.Context, schemas []provider.ToolSchema)
 // It returns the input-token accounting before and after, so the caller can
 // report what was reclaimed. Backing the /compact command.
 func (a *Agent) Compact(ctx context.Context) (before, after int) {
-	schemas := a.Tools.Schemas()
+	schemas := a.schemas()
 	before = a.inputSize(schemas)
 	a.evictStaleReads()
 	a.spin("compacting")
@@ -646,6 +671,13 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 	// the tool on bad input (or asking the user to approve a doomed call).
 	if err := tool.Validate(tc.Args); err != nil {
 		out := fmt.Sprintf("Error: invalid arguments for %s: %v. Re-issue the call with corrected arguments.", tc.Name, err)
+		if a.OnToolResult != nil {
+			a.OnToolResult(tc.Name, out)
+		}
+		return out, nil
+	}
+	if a.planMode && planBlocked(tc.Name) {
+		out := "Error: plan mode is read-only; use todo_write to record the plan, then stop."
 		if a.OnToolResult != nil {
 			a.OnToolResult(tc.Name, out)
 		}
