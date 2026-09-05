@@ -3,7 +3,7 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
-## [Unreleased]
+## [0.1.21] - 2026-09-04
 
 ### Added
 - `todo_write` tool and a visible session plan. Multi-step tasks get a
