@@ -387,7 +387,7 @@ flags:
 	// keystrokes ourselves, instead of the kernel splitting input at each
 	// newline and echoing the paste markers as literal text. A signal handler
 	// and a defer both restore the terminal so we never leave it raw.
-	fmt.Println(dim + "interactive — type a request; ↑↓ history, arrows to edit, Esc interrupts a running turn, /reset to clear, /help, Ctrl-D to exit" + reset)
+	fmt.Println(dim + "interactive — type a request; ↑↓ history, Tab complete, Ctrl-R search, Ctrl-J newline, Esc interrupts a running turn, /help, Ctrl-D to exit" + reset)
 	if isTerminal(os.Stdin) {
 		if restore, ok := makeRawInput(os.Stdin.Fd()); ok {
 			stdin.raw = true
@@ -667,7 +667,7 @@ flags:
 			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
 		snapshotTurn(sess, cwd, line, ag)
@@ -1228,10 +1228,12 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 		}
 	}
+	elapsed := time.Since(start)
 	if ui != nil {
 		after, _ := ag.ContextUsage()
-		ui.printFooter(time.Since(start), before, after, window)
+		ui.printFooter(elapsed, before, after, window)
 	}
+	notifyTurnDone(elapsed)
 }
 
 func snapshotTurn(sess *session.Session, cwd, prompt string, ag *agent.Agent) {
@@ -1347,7 +1349,8 @@ const (
 // stdin) it falls back to plain line-buffered reads.
 //
 // In raw mode the editor supports left/right cursor movement, Ctrl-A/E, Ctrl-W,
-// and up/down through previous prompts. History is loaded from
+// up/down through previous prompts, Tab completion, Ctrl-R history search,
+// and Ctrl-J / trailing-\ newlines. History is loaded from
 // ~/.cubcoder/history (or $CUBCODER_HISTORY) at startup and rewritten on each
 // new entry so it survives a restart.
 type lineReader struct {
@@ -1521,6 +1524,7 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 	var buf []rune
 	pos := 0
 	paste := false
+	sawCR := false       // paste CRLF: swallow the LF after a CR we already turned into \n
 	row, col := 0, start // screen cursor, relative to the row input starts on
 	histIdx := len(lr.history)
 	draft := ""
@@ -1646,6 +1650,117 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 		redrawFrom(pos)
 	}
 
+	runISearch := func() (accepted string, ok bool) {
+		if len(lr.history) == 0 {
+			fmt.Print("\a")
+			return "", false
+		}
+		query := ""
+		from := len(lr.history)
+		saved := string(buf)
+		lastMatch := saved
+		idx := -1
+
+		find := func(q string, before int) (string, int) {
+			if before > len(lr.history) {
+				before = len(lr.history)
+			}
+			q = strings.ToLower(q)
+			for i := before - 1; i >= 0; i-- {
+				if q == "" || strings.Contains(strings.ToLower(lr.history[i]), q) {
+					return lr.history[i], i
+				}
+			}
+			return "", -1
+		}
+		paint := func(failed bool, match string) {
+			moveTo(0, start)
+			fmt.Print("\r\033[J")
+			label := "reverse-i-search"
+			if failed {
+				label = "failed i-search"
+			}
+			fmt.Printf("%s(%s)`%s':%s %s", dim, label, query, reset, match)
+		}
+		restore := func() {
+			fmt.Print("\r\033[J")
+			fmt.Print(prompt)
+			row, col = 0, start
+			buf = []rune(saved)
+			pos = len(buf)
+			for _, x := range buf {
+				echo(x)
+			}
+			moveTo(layout(pos))
+		}
+
+		match, i := find(query, from)
+		if match != "" {
+			lastMatch, idx = match, i
+		}
+		paint(false, lastMatch)
+
+		for {
+			r, err := lr.readRune()
+			if err != nil {
+				restore()
+				return "", false
+			}
+			switch {
+			case r == 0x1b:
+				if lr.bareEsc() {
+					restore()
+					return "", false
+				}
+				_ = lr.readEscape()
+			case r == '\r':
+				fmt.Print("\n")
+				return lastMatch, true
+			case r == 0x07: // Ctrl-G cancel
+				restore()
+				return "", false
+			case r == 0x12: // Ctrl-R: older match
+				if idx < 0 {
+					fmt.Print("\a")
+					continue
+				}
+				m, j := find(query, idx)
+				if m == "" {
+					paint(true, lastMatch)
+					fmt.Print("\a")
+					continue
+				}
+				lastMatch, idx = m, j
+				paint(false, lastMatch)
+			case r == 0x7f || r == '\b':
+				if query == "" {
+					restore()
+					return "", false
+				}
+				qr := []rune(query)
+				query = string(qr[:len(qr)-1])
+				m, j := find(query, len(lr.history))
+				if m == "" {
+					paint(true, lastMatch)
+				} else {
+					lastMatch, idx = m, j
+					paint(false, lastMatch)
+				}
+			case r < 0x20:
+			default:
+				query += string(r)
+				m, j := find(query, len(lr.history))
+				if m == "" {
+					paint(true, lastMatch)
+					fmt.Print("\a")
+				} else {
+					lastMatch, idx = m, j
+					paint(false, lastMatch)
+				}
+			}
+		}
+	}
+
 	for {
 		r, err := lr.readRune()
 		if err != nil {
@@ -1700,16 +1815,82 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 						buf = append(buf[:pos], buf[pos+1:]...)
 						redrawFrom(pos)
 					}
+				case "[13;2~", "[13;2u", "[27;2;13~": // Shift-Enter (xterm/kitty)
+					insert('\n')
 				}
 			}
 		case r == '\r' || r == '\n':
-			if paste { // a newline inside a paste is content, not submit
+			if paste {
+				// CRLF in a paste is one newline; a lone LF is a newline too.
+				if r == '\n' && sawCR {
+					sawCR = false
+					continue
+				}
+				sawCR = r == '\r'
+				insert('\n')
+				continue
+			}
+			if r == '\n' { // Ctrl-J: insert a newline without submitting
+				insert('\n')
+				continue
+			}
+			if oddTrailingBackslash(string(buf)) {
+				buf = buf[:len(buf)-1]
+				pos = len(buf)
 				insert('\n')
 				continue
 			}
 			moveTo(layout(len(buf)))
 			fmt.Print("\n")
 			return string(buf), nil
+		case r == '\t':
+			if paste {
+				insert('\t')
+				continue
+			}
+			from, repl, matches := completeAt(buf, pos)
+			if len(matches) == 0 {
+				fmt.Print("\a")
+				continue
+			}
+			token := string(buf[from:pos])
+			if repl != token {
+				rest := append([]rune(nil), buf[pos:]...)
+				buf = append(append([]rune{}, buf[:from]...), []rune(repl)...)
+				buf = append(buf, rest...)
+				pos = from + len([]rune(repl))
+				redrawFrom(from)
+				continue
+			}
+			if len(matches) == 1 {
+				fmt.Print("\a")
+				continue
+			}
+			moveTo(layout(len(buf)))
+			fmt.Print("\n")
+			shown := matches
+			if len(shown) > 40 {
+				shown = shown[:40]
+			}
+			for _, m := range shown {
+				fmt.Println(dim + "  " + m + reset)
+			}
+			if len(matches) > 40 {
+				fmt.Printf("%s  … %d more%s\n", dim, len(matches)-40, reset)
+			}
+			fmt.Print(prompt)
+			row, col = 0, start
+			for _, x := range buf {
+				echo(x)
+			}
+			moveTo(layout(pos))
+		case r == 0x12: // Ctrl-R: reverse history search
+			if paste {
+				continue
+			}
+			if s, ok := runISearch(); ok {
+				return s, nil
+			}
 		case r == 0x7f || r == '\b': // backspace
 			if !paste && pos > 0 {
 				buf = append(buf[:pos-1], buf[pos:]...)

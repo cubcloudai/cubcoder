@@ -79,6 +79,37 @@ func TestReadLineCursorAndHistory(t *testing.T) {
 	}
 }
 
+func TestReadLineTabComplete(t *testing.T) {
+	if got := readLineRaw(t, nil, "/pl\t\r"); got != "/plan " {
+		t.Errorf("tab /pl = %q want /plan ", got)
+	}
+}
+
+func TestReadLineMultiline(t *testing.T) {
+	// Ctrl-J (LF) inserts a newline; Enter (CR) submits.
+	if got := readLineRaw(t, nil, "hello\nworld\r"); got != "hello\nworld" {
+		t.Errorf("Ctrl-J = %q", got)
+	}
+	// Trailing \ + Enter continues the line.
+	if got := readLineRaw(t, nil, "hello \\\rworld\r"); got != "hello \nworld" {
+		t.Errorf("backslash continue = %q", got)
+	}
+	// Escaped backslash (\\) + Enter submits.
+	if got := readLineRaw(t, nil, "hello \\\\\r"); got != "hello \\\\" {
+		t.Errorf("escaped backslash = %q", got)
+	}
+}
+
+func TestReadLineReverseSearch(t *testing.T) {
+	if got := readLineRaw(t, []string{"hello world", "foo bar"}, "\x12wor\r"); got != "hello world" {
+		t.Errorf("Ctrl-R wor = %q want hello world", got)
+	}
+	// Ctrl-G cancels and restores the draft.
+	if got := readLineRaw(t, []string{"hello world"}, "abc\x12hel\x07\r"); got != "abc" {
+		t.Errorf("Ctrl-R then Ctrl-G = %q want abc", got)
+	}
+}
+
 func readLineRaw(t *testing.T, history []string, keys string) string {
 	t.Helper()
 	lr := &lineReader{

@@ -87,9 +87,14 @@ mid-run.
 
 At the prompt: ↑/↓ recalls previous submissions (persisted in
 `~/.cubcoder/history`, or `$CUBCODER_HISTORY`); ←/→ move the cursor, Ctrl-A/E
-jump to the start/end, Ctrl-W deletes the previous word. Once context is 75%
-full the prompt shows the percentage. At any confirmation prompt the change
-is shown as a unified diff (or the command and cwd); `y` allow once, `N` deny
+jump to the start/end, Ctrl-W deletes the previous word. Tab completes
+`/commands`, `/attach` paths, `/resume` session ids, and path-shaped tokens
+(`internal/ag…`). Ctrl-R searches history; Ctrl-J (or a line ending in `\`
+then Enter, or Shift-Enter where the terminal sends it) inserts a newline
+without sending. A turn that runs longer than 8s rings the terminal bell
+and sends an OSC 9 notification when it finishes. Once context is 75% full
+the prompt shows the percentage. At any confirmation prompt the change is
+shown as a unified diff (or the command and cwd); `y` allow once, `N` deny
 (default), `a` allow and stop asking for the rest of the session (same as
 `/auto on`).
 

@@ -19,6 +19,8 @@ func makeRawInput(fd uintptr) (func() error, bool) {
 	}
 	n := old
 	n.Lflag &^= syscall.ICANON | syscall.ECHO
+	// Keep Enter as CR so Ctrl-J (LF) can insert a newline instead of submitting.
+	n.Iflag &^= syscall.ICRNL
 	n.Cc[syscall.VMIN] = 1
 	n.Cc[syscall.VTIME] = 0
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCSETS, uintptr(unsafe.Pointer(&n))); e != 0 {

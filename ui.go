@@ -572,6 +572,21 @@ func (t *turnUI) printFooter(elapsed time.Duration, before, after, window int) {
 	fmt.Printf("\n%s%s%s\n", dim, turnFooter(t.tools, elapsed, before, after, window), reset)
 }
 
+// notifyAfter is how long a turn must run before we ding the terminal: short
+// turns finish while the user is still watching; long ones are when people
+// walk away.
+const notifyAfter = 8 * time.Second
+
+// notifyTurnDone rings the bell and sends a terminal notification for a long
+// turn. OSC 9 is iTerm2/WezTerm/Windows Terminal; unknown sequences are ignored.
+func notifyTurnDone(elapsed time.Duration) {
+	if elapsed < notifyAfter || !isTerminal(os.Stdout) {
+		return
+	}
+	fmt.Print("\a")
+	fmt.Print("\033]9;cubcoder: turn finished\a")
+}
+
 func slicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

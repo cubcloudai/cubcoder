@@ -3,6 +3,15 @@
 All notable changes to cubcoder are recorded here. Versions follow the git
 tags; each tagged release ships rebuilt `dist/` binaries with SHA256 checksums.
 
+## [0.1.22] - 2026-09-04
+
+### Added
+- REPL: Tab completes `/commands`, `/attach` paths, `/resume` session ids,
+  and path-shaped tokens. Ctrl-R reverse-searches prompt history. Ctrl-J
+  (or `\` then Enter, or Shift-Enter) inserts a newline without sending.
+  A turn longer than 8s rings the bell and sends an OSC 9 notification
+  when it finishes.
+
 ## [0.1.21] - 2026-09-04
 
 ### Added
