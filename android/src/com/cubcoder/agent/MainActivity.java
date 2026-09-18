@@ -61,6 +61,18 @@ public class MainActivity extends Activity implements Callback {
         btnReset = findViewById(R.id.btn_reset);
         scrollView = findViewById(R.id.scrollView);
 
+        // Auto-scroll to the bottom whenever the chat content grows. Driven by a
+        // layout-change listener so it fires *after* the TextView re-measures.
+        // We scroll explicitly to the content height instead of using
+        // fullScroll(FOCUS_DOWN), which is focus-based and misbehaves because
+        // tv_chat is textIsSelectable (it steals focus).
+        tvChat.addOnLayoutChangeListener((v, left, top, right, bottom,
+                oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (bottom != oldBottom) {
+                scrollView.post(() -> scrollView.scrollTo(0, tvChat.getBottom()));
+            }
+        });
+
         // Restore saved connection settings (persist across app sessions;
         // cleared only on uninstall/clear-data). Only override the layout
         // defaults when a value was actually saved.
@@ -240,9 +252,8 @@ public class MainActivity extends Activity implements Callback {
         runOnUiThread(() -> {
             chatBuffer.append(text);
             tvChat.setText(chatBuffer.toString());
-            // Post the scroll so it runs after the TextView re-lays-out with the
-            // new text; calling fullScroll inline scrolls to the old bottom.
-            scrollView.post(() -> scrollView.fullScroll(View.FOCUS_DOWN));
+            // Scrolling is handled by the OnLayoutChangeListener on tvChat, which
+            // fires once the new text has been measured.
         });
     }
 
