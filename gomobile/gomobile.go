@@ -125,14 +125,11 @@ func (ag *Agent) Run(userMsg string) error {
 
 // runWithCallback executes the agent loop, intercepting callbacks.
 func (ag *Agent) runWithCallback(userMsg string, cb Callback) {
-	origOnText := ag.a.OnText
-	origOnToolCall := ag.a.OnToolCall
-	origOnToolResult := ag.a.OnToolResult
-
+	// Assign fresh handlers each run. Do NOT wrap the existing ag.a.OnText:
+	// these handlers are set only here, so wrapping would chain the previous
+	// run's closure onto this one and emit every delta an extra time per run
+	// (2nd question echoes twice, 3rd thrice, ...).
 	ag.a.OnText = func(delta string) {
-		if origOnText != nil {
-			origOnText(delta)
-		}
 		cb.OnText(delta)
 	}
 	ag.a.OnToolCall = func(name, args string) {
@@ -140,15 +137,9 @@ func (ag *Agent) runWithCallback(userMsg string, cb Callback) {
 		ag.txCnt++
 		ag.mu.Unlock()
 		cb.OnToolCall(name, args)
-		if origOnToolCall != nil {
-			origOnToolCall(name, args)
-		}
 	}
 	ag.a.OnToolResult = func(name, result string) {
 		cb.OnToolResult(name, result)
-		if origOnToolResult != nil {
-			origOnToolResult(name, result)
-		}
 	}
 
 	// agent.Run requires a non-nil context (it flows down to

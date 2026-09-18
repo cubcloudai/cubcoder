@@ -1,6 +1,7 @@
 package com.cubcoder.agent;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -19,6 +20,9 @@ import gomobile.Callback;
 public class MainActivity extends Activity implements Callback {
 
     private static final String TAG = "CubCoder";
+    private static final String PREFS = "cubcoder_prefs";
+
+    private SharedPreferences prefs;
 
     private EditText editMessage;
     private EditText editUrl;
@@ -57,7 +61,25 @@ public class MainActivity extends Activity implements Callback {
         btnReset = findViewById(R.id.btn_reset);
         scrollView = findViewById(R.id.scrollView);
 
-        btnConnect.setOnClickListener(v -> connect());
+        // Restore saved connection settings (persist across app sessions;
+        // cleared only on uninstall/clear-data). Only override the layout
+        // defaults when a value was actually saved.
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String savedUrl = prefs.getString("base_url", null);
+        if (savedUrl != null) editUrl.setText(savedUrl);
+        String savedKey = prefs.getString("api_key", null);
+        if (savedKey != null) editApiKey.setText(savedKey);
+        String savedModel = prefs.getString("model", null);
+        if (savedModel != null) editModel.setText(savedModel);
+
+        // Toggle: connect when disconnected, disconnect when connected.
+        btnConnect.setOnClickListener(v -> {
+            if (connected) {
+                disconnect();
+            } else {
+                connect();
+            }
+        });
         btnSend.setOnClickListener(v -> sendMessage());
         btnReset.setOnClickListener(v -> resetConversation());
     }
@@ -71,6 +93,13 @@ public class MainActivity extends Activity implements Callback {
             Toast.makeText(this, "Enter base URL", Toast.LENGTH_SHORT).show();
             return;
         }
+
+        // Persist settings so they survive app restarts.
+        prefs.edit()
+            .putString("base_url", baseUrl)
+            .putString("api_key", apiKey)
+            .putString("model", model)
+            .apply();
 
         updateStatus("Connecting...");
         btnConnect.setEnabled(false);
@@ -104,6 +133,25 @@ public class MainActivity extends Activity implements Callback {
                 });
             }
         });
+    }
+
+    private void disconnect() {
+        connected = false;
+        final Agent a = agent;
+        agent = null;
+        btnConnect.setText("Connect");
+        updateStatus("Disconnected");
+        appendChatLine("\n🔌 Disconnected\n");
+        // End the session (cancels any in-flight request) off the UI thread.
+        if (a != null) {
+            executor.execute(() -> {
+                try {
+                    a.end();
+                } catch (Exception e) {
+                    Log.e(TAG, "Disconnect failed", e);
+                }
+            });
+        }
     }
 
     private void sendMessage() {
@@ -192,7 +240,9 @@ public class MainActivity extends Activity implements Callback {
         runOnUiThread(() -> {
             chatBuffer.append(text);
             tvChat.setText(chatBuffer.toString());
-            scrollView.fullScroll(ScrollView.FOCUS_DOWN);
+            // Post the scroll so it runs after the TextView re-lays-out with the
+            // new text; calling fullScroll inline scrolls to the old bottom.
+            scrollView.post(() -> scrollView.fullScroll(View.FOCUS_DOWN));
         });
     }
 
