@@ -8,7 +8,7 @@ set -euo pipefail
 #   CUBCODER_DEST      install path (default /usr/local/bin/cubcoder)
 #   CUBCODER_ARCH      override arch detection (amd64|arm64)
 
-BASE_URL="${CUBCODER_BASE_URL:-https://raw.githubusercontent.com/CubCloud/cubcoder/main/dist}"
+BASE_URL="${CUBCODER_BASE_URL:-https://raw.githubusercontent.com/cubcloudai/cubcoder/main/dist}"
 DEST="${CUBCODER_DEST:-/usr/local/bin/cubcoder}"
 
 case "$(uname -s)" in
