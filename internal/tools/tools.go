@@ -598,11 +598,12 @@ func gitDiff(root string) *Tool {
 
 // ---- web_search (read-only) ----
 
-// DefaultSearchURL is the SearXNG endpoint web_search queries. It points at
-// CubCloud's self-hosted search node, which runs beside the LiteLLM gateway, so
-// a query is answered from CubCloud infrastructure rather than a third-party
-// search API. Override with the search_url config field / CUBCODER_SEARCH_URL.
-const DefaultSearchURL = "http://10.10.20.20:8888"
+// DefaultSearchURL is the SearXNG base web_search queries. It is empty by
+// default: the search node is a private CubCloud service with no public
+// endpoint, so its address is not shipped in the binary. Point web_search at a
+// SearXNG base with the search_url config field / CUBCODER_SEARCH_URL; until
+// then web_search reports that it is not configured.
+const DefaultSearchURL = ""
 
 // searchURL is the active SearXNG base. SetSearchURL overrides it once at
 // startup; web_search reads it per call.
@@ -641,6 +642,9 @@ func webSearch() *Tool {
 			}
 			if strings.TrimSpace(a.Query) == "" {
 				return "", fmt.Errorf("query is required")
+			}
+			if searchURL == "" {
+				return "", fmt.Errorf("web_search is not configured: set search_url (or CUBCODER_SEARCH_URL) to a SearXNG base with JSON output enabled")
 			}
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()

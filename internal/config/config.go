@@ -34,7 +34,7 @@ type Config struct {
 }
 
 const (
-	DefaultBaseURL          = "http://10.10.20.20:8080/v1"
+	DefaultBaseURL          = "https://ma.cubcloud.ai/v1"
 	DefaultModel            = "Qwen3.6-35B-A3B-FP8"
 	DefaultAnthropicBaseURL = "https://api.anthropic.com"
 	// DefaultMaxTokens overrides LiteLLM's 4096 fallback output cap, which

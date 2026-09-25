@@ -37,7 +37,7 @@ type Callback interface {
 
 // Config holds the connection settings for the model provider.
 type Config struct {
-	BaseURL      string // e.g. http://10.10.20.20:8080/v1
+	BaseURL      string // e.g. https://ma.cubcloud.ai/v1
 	APIKey       string
 	Model        string
 	AnthropicKey string

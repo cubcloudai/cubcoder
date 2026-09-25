@@ -14,7 +14,7 @@ import (
 // OpenAI is an OpenAI-compatible chat client. Points at the LiteLLM gateway
 // (which speaks the OpenAI wire format) for the local model.
 type OpenAI struct {
-	BaseURL      string // e.g. http://10.10.20.20:8080/v1
+	BaseURL      string // e.g. https://ma.cubcloud.ai/v1
 	APIKey       string
 	Model        string
 	MaxTokens    int // output cap ceiling; 0 lets the server decide
