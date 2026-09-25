@@ -12,7 +12,7 @@
         android:background="#16213e"
         android:padding="4dp"
         android:gravity="center_vertical">
-        <EditText android:id="@+id/edit_url" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:hint="Base URL" android:inputType="textUri" android:text="http://10.10.20.20:8080/v1" android:textSize="11sp" android:padding="4dp" android:maxLines="1" android:ellipsize="end" />
+        <EditText android:id="@+id/edit_url" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:hint="Base URL" android:inputType="textUri" android:text="https://ma.cubcloud.ai/v1" android:textSize="11sp" android:padding="4dp" android:maxLines="1" android:ellipsize="end" />
         <EditText android:id="@+id/edit_api_key" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:hint="API Key" android:inputType="textPassword" android:textSize="11sp" android:padding="4dp" android:maxLines="1" android:ellipsize="end" />
         <EditText android:id="@+id/edit_model" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:hint="Model" android:inputType="text" android:text="Qwen3.6-35B-A3B-FP8" android:textSize="11sp" android:padding="4dp" android:maxLines="1" android:ellipsize="end" />
     </LinearLayout>

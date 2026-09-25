@@ -8,8 +8,8 @@ import (
 
 func TestSudoPromptRe(t *testing.T) {
 	matches := []string{
-		"[sudo] password for brandon: ",
-		"[sudo] password for brandon:",
+		"[sudo] password for user: ",
+		"[sudo] password for user:",
 		"Sorry, try again.\n[sudo] password for root: ",
 	}
 	for _, s := range matches {
@@ -18,9 +18,9 @@ func TestSudoPromptRe(t *testing.T) {
 		}
 	}
 	nonMatches := []string{
-		"brandon@10.10.20.11's password: ",           // ssh — must not match
+		"user@example.com's password: ",             // ssh — must not match
 		"Password: ",                                 // too generic
-		"[sudo] password for brandon: granted\ndone", // prompt not at tail
+		"[sudo] password for user: granted\ndone", // prompt not at tail
 	}
 	for _, s := range nonMatches {
 		if sudoPromptRe.MatchString(s) {
@@ -36,7 +36,7 @@ func TestSudoWatchCaptureAndRemember(t *testing.T) {
 	con := &Console{Out: io.Discard, Ask: func(q string) bool { asked = q; return true }}
 	w := &sudoWatch{con: con, answer: io.Discard}
 
-	w.scan([]byte("[sudo] password for brandon: "))
+	w.scan([]byte("[sudo] password for user: "))
 	w.observe([]byte("hunter3"))
 	w.observe([]byte{0x7f}) // backspace the 3
 	w.observe([]byte("2\r"))
@@ -59,7 +59,7 @@ func TestSudoWatchDiscardOnFailure(t *testing.T) {
 		return false
 	}}
 	w := &sudoWatch{con: con, answer: io.Discard}
-	w.scan([]byte("[sudo] password for brandon: "))
+	w.scan([]byte("[sudo] password for user: "))
 	w.observe([]byte("hunter2\r"))
 	w.finish(1)
 	if con.SudoRemembered() {
@@ -75,7 +75,7 @@ func TestSudoWatchAutoAnswerAndRejection(t *testing.T) {
 	var answered bytes.Buffer
 	w := &sudoWatch{con: con, answer: &answered}
 
-	w.scan([]byte("[sudo] password for brandon: "))
+	w.scan([]byte("[sudo] password for user: "))
 	if got := answered.String(); got != "hunter2\n" {
 		t.Fatalf("auto-answer wrote %q, want %q", got, "hunter2\n")
 	}
@@ -84,7 +84,7 @@ func TestSudoWatchAutoAnswerAndRejection(t *testing.T) {
 	}
 
 	// sudo rejects it and prompts again
-	w.scan([]byte("Sorry, try again.\n[sudo] password for brandon: "))
+	w.scan([]byte("Sorry, try again.\n[sudo] password for user: "))
 	if con.SudoRemembered() {
 		t.Fatal("rejected password still cached")
 	}
@@ -98,7 +98,7 @@ func TestSudoWatchSplitPrompt(t *testing.T) {
 	con := &Console{Out: io.Discard}
 	w := &sudoWatch{con: con, answer: io.Discard}
 	w.scan([]byte("[sudo] password"))
-	w.scan([]byte(" for brandon: "))
+	w.scan([]byte(" for user: "))
 	if !w.capturing {
 		t.Fatal("split prompt not detected")
 	}

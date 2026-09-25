@@ -16,12 +16,11 @@ printf 'Reply with only: pong\n/status\nexit\n' | ./cubcoder 2>&1 | sed 's/\x1b\
 
 The `sed` strips ANSI colors for readable captures.
 
-Backend: the default gateway is LiteLLM at `http://10.10.20.20:8080/v1`
-(config in `~/.cubcoder/config.json`). If it is down (connection refused),
-point straight at vLLM on the RTX box with
-`-url http://10.10.20.18:30000/v1` — same OpenAI wire format, no key
-enforced, model `Qwen3.6-35B-A3B-FP8`. Check with
-`curl http://10.10.20.18:30000/v1/models`.
+Backend: the default gateway is the LiteLLM tunnel at
+`https://ma.cubcloud.ai/v1` (config in `~/.cubcoder/config.json`). Override
+the base with `-url <base>/v1` or `CUBCODER_API_URL` — any OpenAI-compatible
+endpoint works. Check reachability with `curl <base>/v1/models`
+(the gateway needs the API key; a direct vLLM endpoint typically does not).
 
 Gotchas:
 - The startup preflight pings `/models` with a short timeout; a down gateway
