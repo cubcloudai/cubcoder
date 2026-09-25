@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Updates the cubcoder executable from the Gitea raw endpoint.
-# Redistributable: copy to any Linux or macOS machine on the LAN and run.
+# Updates the cubcoder executable from the public GitHub raw endpoint.
+# Redistributable: copy to any Linux or macOS machine (LAN or internet) and run.
 # Overridable via env:
-#   CUBCODER_BASE_URL  base raw URL (default points at the build server)
+#   CUBCODER_BASE_URL  base raw URL (default points at the public GitHub repo)
 #   CUBCODER_DEST      install path (default /usr/local/bin/cubcoder)
 #   CUBCODER_ARCH      override arch detection (amd64|arm64)
 
-BASE_URL="${CUBCODER_BASE_URL:-http://10.10.20.19:3000/cubby/cubcoder/raw/branch/main/dist}"
+BASE_URL="${CUBCODER_BASE_URL:-https://raw.githubusercontent.com/CubCloud/cubcoder/main/dist}"
 DEST="${CUBCODER_DEST:-/usr/local/bin/cubcoder}"
 
 case "$(uname -s)" in
@@ -51,7 +51,7 @@ if ! DL "$TMP" "$URL"; then
   exit 1
 fi
 
-# Sanity check: must be a native executable, not a Gitea HTML page.
+# Sanity check: must be a native executable, not an HTML error page.
 # ELF magic on Linux, Mach-O 64-bit magic on macOS.
 case "$OS" in
   linux)  MAGIC="7f454c46"; KIND="ELF" ;;
@@ -60,7 +60,7 @@ esac
 if command -v file >/dev/null 2>&1; then
   if ! file "$TMP" | grep -q "$KIND"; then
     echo "ERROR: download is not a $KIND binary (got: $(file -b "$TMP"))" >&2
-    echo "Check the URL — /src/ returns the HTML viewer, use /raw/." >&2
+    echo "Check the URL — it must point at raw.githubusercontent.com/.../dist, not the GitHub HTML file view." >&2
     exit 1
   fi
 else
