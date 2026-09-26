@@ -85,6 +85,55 @@ func TestTruncatedToolCallDoesNotPoisonHistory(t *testing.T) {
 	}
 }
 
+// A turn cut off at the output-token limit while writing the answer (no tool
+// call) must not be treated as the final answer: the agent keeps the partial
+// text, nudges the model to continue, and runs again to a clean finish. This is
+// the "no final summary" symptom — the loop used to return on the half-written
+// turn.
+func TestTruncatedTextContinuesToFinish(t *testing.T) {
+	stub := &stubProvider{responses: []*provider.Response{
+		{Truncated: true, Content: "Here is the start of the answer"}, // cut off, no tool call
+		{Content: "and here is the finished answer."},                 // clean continuation
+	}}
+
+	a := New(stub, tools.New())
+	if err := a.Run(context.Background(), "explain at length"); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if stub.calls != 2 {
+		t.Fatalf("expected 2 model turns (truncated + continuation), got %d", stub.calls)
+	}
+	var continued bool
+	for _, m := range stub.lastSent {
+		if m.Role == "user" && strings.Contains(m.Content, "cut off at the output token limit") {
+			continued = true
+		}
+	}
+	if !continued {
+		t.Fatal("expected a continuation nudge after the truncated text turn")
+	}
+}
+
+// A reasoning model can spend its whole output budget thinking and hit the
+// limit before writing any answer text, turn after turn. The agent must bound
+// that so it stops instead of looping forever. The stub has only maxTruncStalls
+// scripted responses, so an unbounded loop would index past them and panic.
+func TestReasoningOnlyTruncationStallsCleanly(t *testing.T) {
+	resps := make([]*provider.Response, maxTruncStalls)
+	for i := range resps {
+		resps[i] = &provider.Response{Truncated: true, Content: "", Reasoning: "thinking..."}
+	}
+	stub := &stubProvider{responses: resps}
+
+	a := New(stub, tools.New())
+	if err := a.Run(context.Background(), "overthink this"); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if stub.calls != maxTruncStalls {
+		t.Fatalf("expected the loop to stop after %d empty truncated turns, got %d", maxTruncStalls, stub.calls)
+	}
+}
+
 // A turn with no finish_reason flag but invalid JSON args (server didn't report
 // the cut off) must still be caught by the structural check.
 func TestIncompleteArgsCaughtWithoutTruncatedFlag(t *testing.T) {

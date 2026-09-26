@@ -36,7 +36,8 @@ type Agent struct {
 	// Confirm gates mutating tools (write/edit/run). Return false to deny.
 	Confirm func(toolName, args string) bool
 	// Output hooks.
-	OnText       func(delta string) // streamed assistant text
+	OnText       func(delta string) // streamed assistant answer text
+	OnReason     func(delta string) // streamed model thinking (rendered dimmed)
 	OnToolCall   func(name, args string)
 	OnToolResult func(name, result string)
 	// Spinner shows progress while waiting on the model or a running tool.
@@ -228,16 +229,39 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 	a.messages = append(a.messages, provider.Message{Role: "user", Content: text, Images: images})
 	schemas := a.schemas()
 
+	// stalledTrunc counts consecutive turns that hit the output-token limit
+	// before writing any answer text (a reasoning model spending its whole
+	// budget thinking). Continuing past that would loop with nothing to show, so
+	// it caps the retries.
+	stalledTrunc := 0
+
 	for i := 0; i < a.MaxIters; i++ {
 		// Keep the conversation inside the model's window: when input grows past
 		// the threshold, summarize the oldest rounds and drop their raw text.
 		a.maybeCompact(ctx, schemas)
 
-		// Wrap the text stream: drop leading whitespace so turns don't open
-		// with blank lines, and track whether any real text was shown so we
-		// only emit a trailing newline (and skip it on tool-only turns).
+		// Wrap the output stream: drop leading whitespace so a block doesn't open
+		// with blank lines, and track whether any real answer text was shown so we
+		// only emit a trailing newline (and skip it on tool-only turns). Thinking
+		// (reasoning) is routed to its own hook so the UI can dim it.
 		printed := false
-		stream := func(delta string) {
+		reasoned := false
+		stream := func(delta string, reasoning bool) {
+			if reasoning {
+				if a.OnReason == nil {
+					return
+				}
+				if !reasoned {
+					delta = strings.TrimLeft(delta, " \t\r\n")
+					if delta == "" {
+						return
+					}
+					reasoned = true
+					a.spinStop() // replace "thinking" spinner with the live thinking stream
+				}
+				a.OnReason(delta)
+				return
+			}
 			if a.OnText == nil {
 				return
 			}
@@ -247,7 +271,7 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 					return
 				}
 				printed = true
-				a.spinStop() // clear "thinking" before the first text
+				a.spinStop() // clear "thinking" before the first answer text
 			}
 			a.OnText(delta)
 		}
@@ -284,6 +308,38 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			}
 			continue
 		}
+
+		// Cut off at the output-token limit with no tool call to run: the turn
+		// stopped partway through the answer (or spent its whole budget thinking
+		// and never reached the answer). Ending here leaves a half-written summary
+		// — or nothing — on screen, which is the "no final summary" and truncated
+		// "repeated" retries users see. Keep the partial text and ask the model to
+		// finish, bounded so a pure-thinking stall can't loop forever.
+		if resp.Truncated {
+			if printed && a.OnText != nil {
+				a.OnText("\n")
+			}
+			partial := resp.Content
+			if strings.TrimSpace(partial) == "" {
+				stalledTrunc++
+				partial = "(no answer text — the model reached the output-token limit while thinking)"
+			} else {
+				stalledTrunc = 0
+			}
+			a.messages = append(a.messages, provider.Message{Role: "assistant", Content: partial})
+			if stalledTrunc >= maxTruncStalls {
+				if a.OnText != nil {
+					a.OnText("[reached the output-token limit without producing an answer; raise -max-tokens / CUBCODER_MAX_TOKENS or narrow the task]\n")
+				}
+				return nil
+			}
+			if a.OnText != nil {
+				a.OnText("[output cut off at the token limit — continuing]\n")
+			}
+			a.messages = append(a.messages, provider.Message{Role: "user", Content: continueNudge})
+			continue
+		}
+		stalledTrunc = 0
 
 		// Record the assistant turn (text + any tool calls).
 		a.messages = append(a.messages, provider.Message{
@@ -326,7 +382,17 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 	return fmt.Errorf("stopped after %d tool iterations without finishing; changes made so far are kept — send another message to continue, or raise the cap with -max-iters / CUBCODER_MAX_ITERS", a.MaxIters)
 }
 
-const truncationNudge = "Your previous response was cut off at the output token limit before the tool call finished, so the arguments were incomplete and nothing was run. Do not repeat that call verbatim. For large files, write them in smaller pieces (an initial write_file followed by edit_file appends), or split the work into smaller steps, then continue."
+const truncationNudge = "Your previous response was cut off at the output token limit before the tool call finished, so the arguments were incomplete and nothing was run. Continue from where you left off: do not repeat that call verbatim and do not re-explain or restate text you already wrote. For large files, write them in smaller pieces (an initial write_file followed by edit_file appends), or split the work into smaller steps, then continue."
+
+// continueNudge resumes a turn cut off while writing the answer (or thinking)
+// with no tool call. The partial text is already in history and on screen, so
+// the model must pick up rather than start over — otherwise it repeats itself.
+const continueNudge = "Your previous message was cut off at the output token limit before you finished. Continue from exactly where you left off and complete the answer. Do not repeat or restate anything you already wrote, and be concise."
+
+// maxTruncStalls bounds consecutive truncated turns that produced no answer
+// text. Two lets a genuine near-miss finish on the retry while stopping a
+// reasoning model that would otherwise think past the limit every turn.
+const maxTruncStalls = 2
 
 // hasIncompleteToolCall reports whether any tool call carries arguments that
 // are not valid, complete JSON — the signature of a turn truncated mid-call.

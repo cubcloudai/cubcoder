@@ -486,22 +486,65 @@ func splitDiffLines(s string) []string {
 type turnUI struct {
 	tools     int
 	afterTool bool
+	inReason  bool // last thing printed was streamed thinking
+	md        *mdRenderer
+}
+
+// renderer returns the markdown renderer, defaulting to a disabled (raw
+// pass-through) one so a zero-value turnUI is safe.
+func (t *turnUI) renderer() *mdRenderer {
+	if t.md == nil {
+		t.md = newMDRenderer(false)
+	}
+	return t.md
 }
 
 func (t *turnUI) reset() {
 	t.tools = 0
 	t.afterTool = false
+	t.inReason = false
+	t.renderer().reset()
+}
+
+// endReason closes an open thinking block so the answer (or a tool line) starts
+// on its own line, visually separated from the dimmed thinking above it.
+func (t *turnUI) endReason(sep string) {
+	if t.inReason {
+		fmt.Print(reset + sep)
+		t.inReason = false
+	}
+}
+
+// onReason streams the model's thinking, dimmed, under a one-time label so it
+// reads as scaffolding rather than the answer. Each turn's thinking opens the
+// block once; onText / onToolCall close it.
+func (t *turnUI) onReason(delta string) {
+	if delta == "" {
+		return
+	}
+	if t.afterTool {
+		fmt.Print("\n")
+		t.afterTool = false
+	}
+	if !t.inReason {
+		fmt.Print(dim + "thinking\n")
+		t.inReason = true
+	}
+	fmt.Print(dim + delta)
 }
 
 func (t *turnUI) onText(delta string) {
+	t.endReason("\n\n")
 	if t.afterTool && delta != "" {
 		fmt.Print("\n")
 		t.afterTool = false
 	}
-	fmt.Print(delta)
+	t.renderer().write(delta)
 }
 
 func (t *turnUI) onToolCall(name, args string) {
+	t.renderer().flush() // finish any half-streamed answer line first
+	t.endReason("\n")
 	t.tools++
 	if !t.afterTool {
 		fmt.Print("\n")
@@ -569,6 +612,8 @@ func formatCheckpoints(cps []session.Checkpoint) string {
 }
 
 func (t *turnUI) printFooter(elapsed time.Duration, before, after, window int) {
+	t.renderer().flush() // render any buffered final line before the footer
+	t.endReason("")      // a thinking-only turn leaves the block open; close it first
 	fmt.Printf("\n%s%s%s\n", dim, turnFooter(t.tools, elapsed, before, after, window), reset)
 }
 

@@ -19,6 +19,7 @@ type Config struct {
 	ContextLimit int  // total context window; 0 = use the backend's own default
 	MaxIters     int  // max tool-loop iterations per request
 	AutoApprove  bool // skip permission prompts for writes/commands
+	NoThinking   bool // disable the model's reasoning/thinking (faster, fewer tokens)
 
 	// CommandTimeout is the default run_command timeout in seconds; 0 keeps the
 	// tools package's built-in default (120s). The model can raise it per call
@@ -61,6 +62,7 @@ type FileConfig struct {
 	ContextLimit     int    `json:"context_limit,omitempty"`
 	MaxIters         int    `json:"max_iters,omitempty"`
 	CommandTimeout   int    `json:"command_timeout,omitempty"`
+	NoThinking       bool   `json:"no_thinking,omitempty"`
 	AnthropicKey     string `json:"anthropic_api_key,omitempty"`
 	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
 	SearchURL        string `json:"search_url,omitempty"`
@@ -137,6 +139,12 @@ func (fc *FileConfig) SetField(name, value string) error {
 		fc.AnthropicBaseURL = value
 	case "search_url":
 		fc.SearchURL = value
+	case "no_thinking":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("no_thinking must be a boolean (true/false): %w", err)
+		}
+		fc.NoThinking = b
 	case "max_tokens", "context_limit", "max_iters", "command_timeout":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -153,7 +161,7 @@ func (fc *FileConfig) SetField(name, value string) error {
 			fc.CommandTimeout = n
 		}
 	default:
-		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, max_tokens, context_limit, max_iters, command_timeout)", name)
+		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, no_thinking, max_tokens, context_limit, max_iters, command_timeout)", name)
 	}
 	return nil
 }
@@ -164,17 +172,20 @@ func loadFile() FileConfig {
 }
 
 // Load resolves config: explicit args > CUBCODER_* env > config file > defaults.
-func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, maxIters, commandTimeout int, autoApprove bool) Config {
+func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, maxIters, commandTimeout int, autoApprove, noThinking bool) Config {
 	fc := loadFile()
 	return Config{
-		BaseURL:          firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), fc.BaseURL, DefaultBaseURL),
-		APIKey:           firstNonEmpty(apiKey, os.Getenv("CUBCODER_API_KEY"), fc.APIKey),
-		Model:            firstNonEmpty(model, os.Getenv("CUBCODER_MODEL"), fc.Model, DefaultModel),
-		MaxTokens:        firstPositive(maxTokens, atoi(os.Getenv("CUBCODER_MAX_TOKENS")), fc.MaxTokens, DefaultMaxTokens),
-		ContextLimit:     firstPositive(contextLimit, atoi(os.Getenv("CUBCODER_CONTEXT_LIMIT")), fc.ContextLimit), // 0 ⇒ backend default
-		MaxIters:         firstPositive(maxIters, atoi(os.Getenv("CUBCODER_MAX_ITERS")), fc.MaxIters, DefaultMaxIters),
-		CommandTimeout:   firstPositive(commandTimeout, atoi(os.Getenv("CUBCODER_COMMAND_TIMEOUT")), fc.CommandTimeout), // 0 ⇒ tools default
-		AutoApprove:      autoApprove,
+		BaseURL:        firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), fc.BaseURL, DefaultBaseURL),
+		APIKey:         firstNonEmpty(apiKey, os.Getenv("CUBCODER_API_KEY"), fc.APIKey),
+		Model:          firstNonEmpty(model, os.Getenv("CUBCODER_MODEL"), fc.Model, DefaultModel),
+		MaxTokens:      firstPositive(maxTokens, atoi(os.Getenv("CUBCODER_MAX_TOKENS")), fc.MaxTokens, DefaultMaxTokens),
+		ContextLimit:   firstPositive(contextLimit, atoi(os.Getenv("CUBCODER_CONTEXT_LIMIT")), fc.ContextLimit), // 0 ⇒ backend default
+		MaxIters:       firstPositive(maxIters, atoi(os.Getenv("CUBCODER_MAX_ITERS")), fc.MaxIters, DefaultMaxIters),
+		CommandTimeout: firstPositive(commandTimeout, atoi(os.Getenv("CUBCODER_COMMAND_TIMEOUT")), fc.CommandTimeout), // 0 ⇒ tools default
+		AutoApprove:    autoApprove,
+		// A bool can't distinguish "unset" from "false", so any source asking to
+		// disable thinking wins (re-enable at runtime with /think on).
+		NoThinking:       noThinking || envBool("CUBCODER_NO_THINKING") || fc.NoThinking,
 		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), fc.AnthropicKey),
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),
 		// Empty leaves the tools package on its built-in DefaultSearchURL; main
@@ -208,4 +219,10 @@ func atoi(s string) int {
 		return 0
 	}
 	return n
+}
+
+// envBool reads a boolean env var, treating an empty or invalid value as false.
+func envBool(name string) bool {
+	b, err := strconv.ParseBool(os.Getenv(name))
+	return err == nil && b
 }

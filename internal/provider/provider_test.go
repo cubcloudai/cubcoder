@@ -26,6 +26,9 @@ func TestCapOutputTokens(t *testing.T) {
 		{"unknown limit passes configured through", 32768, 9_000_000, 32768, true /*limit 0*/},
 		{"input squeezes output below the ceiling", 32768, limit - 20000, limit - (limit - 20000) - budgetMargin, true},
 		{"nearly full fails", 32768, limit - 1000, 0, false},
+		// A small configured cap in a nearly-empty window must pass through, not
+		// be misreported as "context full" just for being below budgetFloor.
+		{"small cap in roomy window passes through", 200, 3000, 200, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -40,8 +43,11 @@ func TestCapOutputTokens(t *testing.T) {
 			if c.wantOK && max != c.wantMax {
 				t.Fatalf("max = %d, want %d", max, c.wantMax)
 			}
-			if ok && max < budgetFloor {
-				t.Fatalf("ok but max %d below floor %d", max, budgetFloor)
+			// An ok result must be a usable positive cap. It may be below
+			// budgetFloor when the caller configured a small cap in a roomy window;
+			// the floor gates the remaining window budget, not the configured cap.
+			if ok && max <= 0 {
+				t.Fatalf("ok but max %d is not a usable cap", max)
 			}
 		})
 	}

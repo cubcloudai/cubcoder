@@ -66,6 +66,12 @@ type Response struct {
 	// A turn cut off mid-tool-call has incomplete JSON arguments, so the agent
 	// must not record or execute them.
 	Truncated bool
+	// Reasoning holds any separate chain-of-thought the backend streamed apart
+	// from the answer (Qwen/vLLM's delta.reasoning_content). It is NOT stored in
+	// the conversation (the chat template strips prior thinking) — the agent uses
+	// it only to tell a "spent the whole output budget thinking" turn from an
+	// empty one when a turn truncates before any answer text.
+	Reasoning string
 	// Usage is the server's exact token accounting for this request, when the
 	// backend reports it. Zero values mean unknown; callers must fall back to
 	// EstimateInputTokens.
@@ -80,8 +86,11 @@ type Usage struct {
 	OutputTokens int
 }
 
-// StreamFunc receives assistant text as it streams. May be nil.
-type StreamFunc func(textDelta string)
+// StreamFunc receives assistant output as it streams. May be nil. reasoning is
+// true for the model's separate thinking channel (Qwen/vLLM reasoning_content,
+// Anthropic thinking blocks) and false for the answer text; callers render the
+// two differently (thinking is shown dimmed).
+type StreamFunc func(delta string, reasoning bool)
 
 // Token-budget tuning. The input estimate is deliberately rough: we don't ship
 // the model's tokenizer, so we overestimate (code packs more tokens per byte
@@ -125,12 +134,18 @@ func CapOutputTokens(configured, contextLimit, inputTokens int) (max int, ok boo
 	if contextLimit <= 0 {
 		return configured, true
 	}
-	max = configured
-	if budget := contextLimit - inputTokens - budgetMargin; budget < max {
-		max = budget
+	// Room left in the window after the input and a safety margin. Only this
+	// being below the floor means the request is doomed; a small configured cap
+	// in a roomy window is fine and passes straight through (an earlier version
+	// failed here whenever configured < floor, misreporting an empty window as
+	// "nearly full").
+	budget := contextLimit - inputTokens - budgetMargin
+	if budget < budgetFloor {
+		return budget, false
 	}
-	if max < budgetFloor {
-		return max, false
+	max = configured
+	if budget < max {
+		max = budget
 	}
 	return max, true
 }
@@ -214,6 +229,14 @@ type Provider interface {
 	// ContextWindow is the model's total token budget (input + output), used to
 	// decide when to compact history. 0 means unknown.
 	ContextWindow() int
+}
+
+// ThinkingToggler is an optional Provider capability: backends whose reasoning
+// (chain-of-thought) can be switched off to save output tokens and latency on
+// simple turns. Backends without a thinking mode don't implement it.
+type ThinkingToggler interface {
+	SetThinking(enabled bool)
+	ThinkingEnabled() bool
 }
 
 // Pinger is an optional Provider capability: a cheap startup reachability and

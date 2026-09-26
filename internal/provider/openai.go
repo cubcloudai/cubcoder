@@ -20,7 +20,17 @@ type OpenAI struct {
 	MaxTokens    int // output cap ceiling; 0 lets the server decide
 	ContextLimit int // total context window; caps output to fit. 0 = unknown
 	HTTP         *http.Client
+	// DisableThinking turns off the model's chain-of-thought server-side (Qwen's
+	// enable_thinking chat-template switch), so reasoning tokens are never
+	// generated. Faster and cheaper for simple turns; toggled via SetThinking.
+	DisableThinking bool
 }
+
+// SetThinking turns the model's thinking on or off (ThinkingToggler).
+func (o *OpenAI) SetThinking(enabled bool) { o.DisableThinking = !enabled }
+
+// ThinkingEnabled reports whether the model will produce reasoning.
+func (o *OpenAI) ThinkingEnabled() bool { return !o.DisableThinking }
 
 func NewOpenAI(baseURL, apiKey, model string) *OpenAI {
 	return &OpenAI{
@@ -141,6 +151,10 @@ type oaiRequest struct {
 	ToolChoice string       `json:"tool_choice,omitempty"`
 	MaxTokens  int          `json:"max_tokens,omitempty"`
 	Stream     bool         `json:"stream"`
+	// ChatTemplateKwargs passes model-template switches through vLLM/LiteLLM —
+	// notably {"enable_thinking": false} to suppress Qwen's reasoning. Omitted
+	// when empty so servers that don't understand it are unaffected.
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
 	// StreamOptions asks for a final chunk carrying exact token usage
 	// (supported by vLLM, LiteLLM, and OpenAI; ignored-or-absent elsewhere
 	// just means Usage stays zero and callers keep estimating).
@@ -155,8 +169,13 @@ type oaiStreamOptions struct {
 type oaiStreamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content string `json:"content"`
+			// ReasoningContent is Qwen/vLLM's separate thinking channel. It counts
+			// against max_tokens on the server, so a heavy thinker can spend the
+			// whole output budget here and finish (reason "length") before writing
+			// any Content — which the agent must not mistake for a final answer.
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Function struct {
@@ -180,6 +199,9 @@ type oaiStreamChunk struct {
 
 func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
 	req := oaiRequest{Model: o.Model, Stream: true, StreamOptions: &oaiStreamOptions{IncludeUsage: true}}
+	if o.DisableThinking {
+		req.ChatTemplateKwargs = map[string]any{"enable_thinking": false}
+	}
 	// Tool messages must carry string content in the OpenAI format, so images
 	// produced by a tool (read_file on a PNG) are held back and delivered in one
 	// user message right after that turn's block of tool results — a valid
@@ -259,7 +281,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		return nil, fmt.Errorf("model returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
-	var content strings.Builder
+	var content, reasoning strings.Builder
 	type acc struct {
 		id, name string
 		args     strings.Builder
@@ -296,10 +318,16 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 			finishReason = fr
 		}
 		d := chunk.Choices[0].Delta
+		if d.ReasoningContent != "" {
+			reasoning.WriteString(d.ReasoningContent)
+			if onText != nil {
+				onText(d.ReasoningContent, true)
+			}
+		}
 		if d.Content != "" {
 			content.WriteString(d.Content)
 			if onText != nil {
-				onText(d.Content)
+				onText(d.Content, false)
 			}
 		}
 		for _, tc := range d.ToolCalls {
@@ -320,7 +348,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		return nil, fmt.Errorf("stream read: %w", err)
 	}
 
-	r := &Response{Content: content.String(), Truncated: finishReason == "length", Usage: usage}
+	r := &Response{Content: content.String(), Reasoning: reasoning.String(), Truncated: finishReason == "length", Usage: usage}
 	for _, a := range calls {
 		if a.name == "" {
 			continue

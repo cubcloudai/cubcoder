@@ -12,7 +12,7 @@ import (
 // slashCommands is the first-token Tab-complete set. Keep in sync with /help.
 var slashCommands = []string{
 	"/reset", "/compact", "/plan", "/go", "/undo", "/rewind", "/status",
-	"/sessions", "/resume", "/model", "/login", "/auto", "/attach",
+	"/sessions", "/resume", "/model", "/login", "/auto", "/think", "/attach",
 	"/sudo", "/label", "/agents", "/agent", "/stop", "/help",
 }
 
@@ -50,6 +50,8 @@ func completeAt(buf []rune, pos int) (from int, replacement string, matches []st
 	case cmd == "/resume":
 		matches = completeSessions(token)
 	case cmd == "/auto":
+		matches = prefixMatch([]string{"on", "off"}, token)
+	case cmd == "/think":
 		matches = prefixMatch([]string{"on", "off"}, token)
 	case cmd == "/sudo":
 		matches = prefixMatch([]string{"forget"}, token)

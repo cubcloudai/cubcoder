@@ -209,6 +209,7 @@ type antStreamEvent struct {
 	Delta *struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
+		Thinking    string `json:"thinking"` // carried on thinking_delta events
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"` // carried on message_delta events
 	} `json:"delta"`
@@ -278,7 +279,12 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 			case "text_delta":
 				b.buf.WriteString(ev.Delta.Text)
 				if onText != nil {
-					onText(ev.Delta.Text)
+					onText(ev.Delta.Text, false)
+				}
+			case "thinking_delta":
+				b.buf.WriteString(ev.Delta.Thinking)
+				if onText != nil {
+					onText(ev.Delta.Thinking, true)
 				}
 			case "input_json_delta":
 				b.buf.WriteString(ev.Delta.PartialJSON)
@@ -312,6 +318,8 @@ func (a *Anthropic) parseStream(r io.Reader, onText StreamFunc) (*Response, erro
 		switch b.kind {
 		case "text":
 			out.Content += b.buf.String()
+		case "thinking":
+			out.Reasoning += b.buf.String()
 		case "tool_use":
 			args := b.buf.String()
 			if strings.TrimSpace(args) == "" {

@@ -97,12 +97,15 @@ func (s *spinner) Stop() {
 var version = "dev"
 
 const (
-	dim    = "\033[2m"
-	cyan   = "\033[36m"
-	green  = "\033[32m"
-	red    = "\033[31m"
-	yellow = "\033[33m"
-	reset  = "\033[0m"
+	dim       = "\033[2m"
+	cyan      = "\033[36m"
+	green     = "\033[32m"
+	red       = "\033[31m"
+	yellow    = "\033[33m"
+	reset     = "\033[0m"
+	bold      = "\033[1m"
+	italic    = "\033[3m"
+	underline = "\033[4m"
 )
 
 func main() {
@@ -143,6 +146,7 @@ func main() {
 		maxIters    = flag.Int("max-iters", 0, "max tool-loop iterations per request (env CUBCODER_MAX_ITERS; default 150)")
 		cmdTimeout  = flag.Int("command-timeout", 0, "default run_command timeout in seconds (env CUBCODER_COMMAND_TIMEOUT; default 120)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
+		noThinking  = flag.Bool("no-thinking", false, "disable model reasoning/thinking — faster, fewer tokens (env CUBCODER_NO_THINKING; toggle in the REPL with /think)")
 		label       = flag.String("label", "", "label this window: set the terminal title (also /label in the REPL)")
 		contFlag    = flag.Bool("continue", false, "resume the most recent session started in this directory")
 		resumeID    = flag.String("resume", "", "resume a saved session by id (or unique prefix; see `cubcoder sessions`)")
@@ -173,7 +177,7 @@ flags:
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes)
+	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes, *noThinking)
 	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
 	// Before any registry is built: the run_command description quotes the default.
 	tools.SetCommandTimeout(time.Duration(cfg.CommandTimeout) * time.Second)
@@ -273,8 +277,9 @@ flags:
 		}
 	}
 
-	ui := &turnUI{}
+	ui := &turnUI{md: newMDRenderer(isTerminal(os.Stdout))}
 	ag.OnText = ui.onText
+	ag.OnReason = ui.onReason
 	ag.OnToolCall = ui.onToolCall
 	ag.OnToolResult = ui.onToolResult
 	ag.Confirm = func(name, args string) bool {
@@ -521,6 +526,24 @@ flags:
 			cfg.AutoApprove = false
 			fmt.Println(dim + "auto-approve OFF — will confirm writes and commands" + reset)
 			continue
+		case line == "/think":
+			fmt.Println(dim + "thinking: " + onoff(!cfg.NoThinking) + reset)
+			continue
+		case line == "/think on", line == "/think off":
+			on := line == "/think on"
+			tt, ok := ag.Provider.(provider.ThinkingToggler)
+			if !ok {
+				fmt.Println(dim + "this model has no separate thinking mode to toggle" + reset)
+				continue
+			}
+			tt.SetThinking(on)
+			cfg.NoThinking = !on
+			if on {
+				fmt.Println(dim + "thinking ON — the model reasons before answering (shown dimmed)" + reset)
+			} else {
+				fmt.Println(dim + "thinking OFF — faster, fewer tokens" + reset)
+			}
+			continue
 		case line == "/sudo":
 			if con != nil && con.SudoRemembered() {
 				fmt.Println(dim + "sudo password: remembered for this session (/sudo forget to clear)" + reset)
@@ -667,7 +690,7 @@ flags:
 			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /think [on|off] toggle model thinking (off = faster, fewer tokens)\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
 		snapshotTurn(sess, cwd, line, ag)
@@ -889,6 +912,7 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 	if cfg.ContextLimit > 0 {
 		o.ContextLimit = cfg.ContextLimit
 	}
+	o.DisableThinking = cfg.NoThinking
 	return o, nil
 }
 

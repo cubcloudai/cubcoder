@@ -32,7 +32,7 @@ func (f *fakeProvider) Chat(_ context.Context, _ []provider.Message, _ []provide
 		}}}, nil
 	}
 	if onText != nil {
-		onText("built it")
+		onText("built it", false)
 	}
 	return &provider.Response{Content: "built it"}, nil
 }
@@ -180,7 +180,7 @@ func (f *jailbreakProvider) Chat(_ context.Context, _ []provider.Message, _ []pr
 		}}}, nil
 	}
 	if onText != nil {
-		onText("gave up")
+		onText("gave up", false)
 	}
 	return &provider.Response{Content: "gave up"}, nil
 }
