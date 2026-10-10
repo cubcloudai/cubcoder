@@ -66,6 +66,29 @@ type FileConfig struct {
 	AnthropicKey     string `json:"anthropic_api_key,omitempty"`
 	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
 	SearchURL        string `json:"search_url,omitempty"`
+
+	// Profiles are named backend presets the user switches between without
+	// re-entering each value (/profile in the REPL, -profile at launch).
+	Profiles map[string]Profile `json:"profiles,omitempty"`
+}
+
+// Profile is a saved backend: the endpoint, model, and key(s) that together
+// point cubcoder at one model. Switching profiles swaps all of them at once, so
+// moving between, say, Qwen on one gateway and another model on a different box
+// is one command instead of three config edits. A blank field inherits the
+// live value, so a model-only profile can ride the current endpoint.
+type Profile struct {
+	BaseURL      string `json:"base_url,omitempty"`
+	Model        string `json:"model,omitempty"`
+	APIKey       string `json:"api_key,omitempty"`
+	AnthropicKey string `json:"anthropic_api_key,omitempty"`
+}
+
+// HasProfile reports whether the config file defines a profile by this name.
+func HasProfile(name string) bool {
+	fc, _ := LoadFile()
+	_, ok := fc.Profiles[name]
+	return ok
 }
 
 // Path is the config file location: $CUBCODER_CONFIG if set, else
@@ -171,13 +194,17 @@ func loadFile() FileConfig {
 	return fc
 }
 
-// Load resolves config: explicit args > CUBCODER_* env > config file > defaults.
-func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, maxIters, commandTimeout int, autoApprove, noThinking bool) Config {
+// Load resolves config. Precedence: explicit args > CUBCODER_* env > the named
+// profile (when set) > config file > defaults. A profile named but not defined
+// contributes nothing (its fields are empty), so resolution falls through to
+// the file and defaults as usual.
+func Load(baseURL, apiKey, model, anthropicKey, profile string, maxTokens, contextLimit, maxIters, commandTimeout int, autoApprove, noThinking bool) Config {
 	fc := loadFile()
+	pr := fc.Profiles[profile] // zero Profile when profile is "" or unknown
 	return Config{
-		BaseURL:        firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), fc.BaseURL, DefaultBaseURL),
-		APIKey:         firstNonEmpty(apiKey, os.Getenv("CUBCODER_API_KEY"), fc.APIKey),
-		Model:          firstNonEmpty(model, os.Getenv("CUBCODER_MODEL"), fc.Model, DefaultModel),
+		BaseURL:        firstNonEmpty(baseURL, os.Getenv("CUBCODER_API_URL"), pr.BaseURL, fc.BaseURL, DefaultBaseURL),
+		APIKey:         firstNonEmpty(apiKey, os.Getenv("CUBCODER_API_KEY"), pr.APIKey, fc.APIKey),
+		Model:          firstNonEmpty(model, os.Getenv("CUBCODER_MODEL"), pr.Model, fc.Model, DefaultModel),
 		MaxTokens:      firstPositive(maxTokens, atoi(os.Getenv("CUBCODER_MAX_TOKENS")), fc.MaxTokens, DefaultMaxTokens),
 		ContextLimit:   firstPositive(contextLimit, atoi(os.Getenv("CUBCODER_CONTEXT_LIMIT")), fc.ContextLimit), // 0 ⇒ backend default
 		MaxIters:       firstPositive(maxIters, atoi(os.Getenv("CUBCODER_MAX_ITERS")), fc.MaxIters, DefaultMaxIters),
@@ -186,7 +213,7 @@ func Load(baseURL, apiKey, model, anthropicKey string, maxTokens, contextLimit, 
 		// A bool can't distinguish "unset" from "false", so any source asking to
 		// disable thinking wins (re-enable at runtime with /think on).
 		NoThinking:       noThinking || envBool("CUBCODER_NO_THINKING") || fc.NoThinking,
-		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), fc.AnthropicKey),
+		AnthropicKey:     firstNonEmpty(anthropicKey, os.Getenv("CUBCODER_ANTHROPIC_KEY"), pr.AnthropicKey, fc.AnthropicKey),
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),
 		// Empty leaves the tools package on its built-in DefaultSearchURL; main
 		// injects this via tools.SetSearchURL, which ignores a blank value.

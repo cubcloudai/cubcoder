@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -141,6 +142,7 @@ func main() {
 		key         = flag.String("key", "", "API key (env CUBCODER_API_KEY)")
 		model       = flag.String("model", "", "model name (env CUBCODER_MODEL); a claude-* name uses the Claude backend")
 		anthKey     = flag.String("anthropic-key", "", "Anthropic API key (env CUBCODER_ANTHROPIC_KEY)")
+		profile     = flag.String("profile", "", "start with a saved profile's endpoint/model/key (manage with /profile in the REPL)")
 		maxTokens   = flag.Int("max-tokens", 0, "output token cap per turn (env CUBCODER_MAX_TOKENS; default 32768)")
 		ctxLimit    = flag.Int("context-limit", 0, "total context window; caps output to fit (env CUBCODER_CONTEXT_LIMIT; default per backend)")
 		maxIters    = flag.Int("max-iters", 0, "max tool-loop iterations per request (env CUBCODER_MAX_ITERS; default 150)")
@@ -177,7 +179,17 @@ flags:
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes, *noThinking)
+	cfg := config.Load(*url, *key, *model, *anthKey, *profile, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes, *noThinking)
+	// Track the active profile for /status and /profile; warn (but continue on
+	// defaults) if one was named at launch that the config file doesn't define.
+	activeProfile := ""
+	if *profile != "" {
+		if config.HasProfile(*profile) {
+			activeProfile = *profile
+		} else {
+			fmt.Fprintf(os.Stderr, "%swarning: no profile %q — using defaults (/profile save %s to create it)%s\n", red, *profile, *profile, reset)
+		}
+	}
 	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
 	// Before any registry is built: the run_command description quotes the default.
 	tools.SetCommandTimeout(time.Duration(cfg.CommandTimeout) * time.Second)
@@ -486,6 +498,67 @@ flags:
 			ag.Provider = np
 			fmt.Println(dim + "switched → " + np.Name() + reset)
 			continue
+		case line == "/profile":
+			listProfiles(activeProfile)
+			continue
+		case strings.HasPrefix(line, "/profile "):
+			arg := strings.TrimSpace(strings.TrimPrefix(line, "/profile "))
+			switch {
+			case strings.HasPrefix(arg, "save "):
+				name := strings.TrimSpace(strings.TrimPrefix(arg, "save "))
+				if name == "" {
+					fmt.Printf("%susage: /profile save <name>%s\n", red, reset)
+					continue
+				}
+				if err := saveProfile(name, cfg); err != nil {
+					fmt.Printf("%scan't save profile: %v%s\n", red, err, reset)
+					continue
+				}
+				activeProfile = name
+				fmt.Printf("%ssaved profile %q → %s (%s)%s\n", dim, name, cfg.Model, cfg.BaseURL, reset)
+			case strings.HasPrefix(arg, "rm "), strings.HasPrefix(arg, "forget "):
+				name := strings.TrimSpace(arg[strings.IndexByte(arg, ' ')+1:])
+				if err := removeProfile(name); err != nil {
+					fmt.Printf("%scan't remove profile: %v%s\n", red, err, reset)
+					continue
+				}
+				if activeProfile == name {
+					activeProfile = ""
+				}
+				fmt.Printf("%sremoved profile %q%s\n", dim, name, reset)
+			default:
+				pr, ok := loadProfile(arg)
+				if !ok {
+					fmt.Printf("%sno profile %q — /profile lists them, /profile save <name> creates one%s\n", red, arg, reset)
+					continue
+				}
+				// Apply the profile's non-empty fields over the live config; a blank
+				// field inherits the current value (so a model-only profile keeps the
+				// current endpoint and key).
+				if pr.BaseURL != "" {
+					cfg.BaseURL = pr.BaseURL
+				}
+				if pr.APIKey != "" {
+					cfg.APIKey = pr.APIKey
+				}
+				if pr.AnthropicKey != "" {
+					cfg.AnthropicKey = pr.AnthropicKey
+				}
+				want := cfg.Model
+				if pr.Model != "" {
+					want = pr.Model
+				}
+				np, err := buildProvider(cfg, want)
+				if err != nil {
+					fmt.Printf("%scan't switch: %v%s\n", red, err, reset)
+					continue
+				}
+				cfg.Model = want
+				ag.Provider = np
+				activeProfile = arg
+				fmt.Printf("%sswitched → %s [%s] %s%s\n", dim, arg, np.Name(), cfg.BaseURL, reset)
+			}
+			continue
 		case line == "/login":
 			// Same flow as `cubcoder login`, reading through the REPL's raw-mode
 			// reader. The saved key/model/URL are applied to the live session and
@@ -683,6 +756,9 @@ flags:
 			continue
 		case line == "/status":
 			printStatus(ag, cfg, coord)
+			if activeProfile != "" {
+				fmt.Printf("%sprofile  %s%s\n", dim, activeProfile, reset)
+			}
 			if saving {
 				fmt.Printf("%ssession  %s%s\n", dim, sess.ID, reset)
 			} else {
@@ -690,7 +766,7 @@ flags:
 			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /think [on|off] toggle model thinking (off = faster, fewer tokens)\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          move between lines; at the top/bottom, previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /profile [name|save <name>|rm <name>]  list, switch, save, or delete a backend profile (endpoint+model+key)\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /think [on|off] toggle model thinking (off = faster, fewer tokens)\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          move between lines; at the top/bottom, previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
 		snapshotTurn(sess, cwd, line, ag)
@@ -841,6 +917,14 @@ func runConfig(args []string) error {
 		fmt.Printf("base_url           %s\n", orDefault(fc.BaseURL, config.DefaultBaseURL+" (default)"))
 		fmt.Printf("anthropic_api_key  %s\n", maskOrUnset(fc.AnthropicKey))
 		fmt.Printf("search_url         %s\n", orDefault(fc.SearchURL, tools.DefaultSearchURL+" (default)"))
+		if len(fc.Profiles) > 0 {
+			names := make([]string, 0, len(fc.Profiles))
+			for n := range fc.Profiles {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			fmt.Printf("profiles           %s\n", strings.Join(names, ", "))
+		}
 		return nil
 	case "set":
 		if len(args) < 3 {
@@ -886,6 +970,81 @@ func orDefault(v, def string) string {
 		return dim + def + reset
 	}
 	return v
+}
+
+// loadProfile reads one saved profile from the config file.
+func loadProfile(name string) (config.Profile, bool) {
+	fc, err := config.LoadFile()
+	if err != nil {
+		return config.Profile{}, false
+	}
+	pr, ok := fc.Profiles[name]
+	return pr, ok
+}
+
+// saveProfile stores the live endpoint, model, and key(s) under name, leaving
+// every other config field untouched.
+func saveProfile(name string, cfg config.Config) error {
+	fc, err := config.LoadFile()
+	if err != nil {
+		return err
+	}
+	if fc.Profiles == nil {
+		fc.Profiles = map[string]config.Profile{}
+	}
+	fc.Profiles[name] = config.Profile{
+		BaseURL:      cfg.BaseURL,
+		Model:        cfg.Model,
+		APIKey:       cfg.APIKey,
+		AnthropicKey: cfg.AnthropicKey,
+	}
+	_, err = fc.Save()
+	return err
+}
+
+// removeProfile deletes a saved profile.
+func removeProfile(name string) error {
+	fc, err := config.LoadFile()
+	if err != nil {
+		return err
+	}
+	if _, ok := fc.Profiles[name]; !ok {
+		return fmt.Errorf("no profile %q", name)
+	}
+	delete(fc.Profiles, name)
+	_, err = fc.Save()
+	return err
+}
+
+// listProfiles prints the saved profiles, marking the active one. Keys are
+// never printed; only the endpoint and model that identify each profile.
+func listProfiles(active string) {
+	fc, err := config.LoadFile()
+	if err != nil {
+		fmt.Printf("%scan't read config: %v%s\n", red, err, reset)
+		return
+	}
+	if len(fc.Profiles) == 0 {
+		fmt.Println(dim + "no saved profiles — /profile save <name> stores the current endpoint, model, and key" + reset)
+		return
+	}
+	names := make([]string, 0, len(fc.Profiles))
+	for n := range fc.Profiles {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		pr := fc.Profiles[n]
+		mark := "  "
+		if n == active {
+			mark = "* "
+		}
+		model := pr.Model
+		if model == "" {
+			model = "(current model)"
+		}
+		fmt.Printf("%s%s%s  %s  %s%s\n", dim, mark, n, model, pr.BaseURL, reset)
+	}
 }
 
 // buildProvider selects the backend by model name: a "claude*" model uses the

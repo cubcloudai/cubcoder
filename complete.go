@@ -12,7 +12,7 @@ import (
 // slashCommands is the first-token Tab-complete set. Keep in sync with /help.
 var slashCommands = []string{
 	"/reset", "/compact", "/plan", "/go", "/undo", "/rewind", "/status",
-	"/sessions", "/resume", "/model", "/login", "/auto", "/think", "/attach",
+	"/sessions", "/resume", "/model", "/profile", "/login", "/auto", "/think", "/attach",
 	"/sudo", "/label", "/agents", "/agent", "/stop", "/help",
 }
 

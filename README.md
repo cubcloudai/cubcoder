@@ -72,6 +72,18 @@ defaults**. So `-key`/`CUBCODER_API_KEY`, `-url`/`CUBCODER_API_URL`, and
 per request; raise it for long orchestration-plus-fixup tasks that hit the cap
 mid-run.
 
+### Profiles
+
+A profile is a saved backend: an endpoint, a model, and its key under one name,
+so switching between two models on different boxes is one command instead of
+three config edits. Save the current settings with `/profile save <name>`,
+switch with `/profile <name>` (or list them with `/profile`), and start a
+session on one with `cubcoder -profile <name>`. Profiles live under `profiles`
+in `~/.cubcoder/config.json`; a blank field in a profile inherits the live
+value, so a model-only profile rides the current endpoint. In the precedence
+chain a selected profile sits just below flags and env vars and above the
+file's own top-level fields.
+
 ### REPL commands
 
 | Command          | Effect                                              |
@@ -83,6 +95,7 @@ mid-run.
 | `/undo`          | restore files and conversation to the last checkpoint |
 | `/rewind [n]`    | list checkpoints, or restore checkpoint n           |
 | `/model [name]`  | show or switch the model mid-session                |
+| `/profile [name]`| list backend profiles, or switch to one (`save <name>` / `rm <name>` manage them) |
 | `/login`         | set API key + model, saved to `~/.cubcoder/config.json`, applied live |
 | `/auto [on\|off]`| toggle confirmation prompts for writes/commands     |
 | `/attach <path>` | attach a document (text, PDF, or image) to your next message (`/attach` lists, `/attach clear` drops) |
