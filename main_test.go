@@ -100,6 +100,29 @@ func TestReadLineMultiline(t *testing.T) {
 	}
 }
 
+func TestReadLineVerticalNav(t *testing.T) {
+	// Up from the last line lands at the same column on the line above.
+	if got := readLineRaw(t, nil, "abc\ndef\x1b[AX\r"); got != "abcX\ndef" {
+		t.Errorf("up then insert = %q want abcX\\ndef", got)
+	}
+	// Up then Down returns to the original line and column.
+	if got := readLineRaw(t, nil, "abc\ndef\x1b[A\x1b[BX\r"); got != "abc\ndefX" {
+		t.Errorf("up+down then insert = %q want abc\\ndefX", got)
+	}
+	// The goal column holds across a short middle line over two Up presses.
+	if got := readLineRaw(t, nil, "abcde\nx\nfghij\x1b[A\x1b[AZ\r"); got != "abcdeZ\nx\nfghij" {
+		t.Errorf("goal column over short line = %q want abcdeZ\\nx\\nfghij", got)
+	}
+	// Up on a single-line draft still falls through to history.
+	if got := readLineRaw(t, []string{"older"}, "new\x1b[A\r"); got != "older" {
+		t.Errorf("up on single line = %q want older", got)
+	}
+	// Down on the last line falls through to history (newer -> draft).
+	if got := readLineRaw(t, []string{"older"}, "\x1b[A\x1b[B\r"); got != "" {
+		t.Errorf("down back to draft = %q want empty", got)
+	}
+}
+
 func TestReadLineReverseSearch(t *testing.T) {
 	if got := readLineRaw(t, []string{"hello world", "foo bar"}, "\x12wor\r"); got != "hello world" {
 		t.Errorf("Ctrl-R wor = %q want hello world", got)

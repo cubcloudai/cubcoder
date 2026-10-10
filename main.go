@@ -690,7 +690,7 @@ flags:
 			}
 			continue
 		case line == "/help":
-			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /think [on|off] toggle model thinking (off = faster, fewer tokens)\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
+			fmt.Println(dim + "  /reset         clear the conversation\n  /compact       shrink the conversation now (evict stale reads, summarize old turns)\n  /plan [task]   show the plan, or outline steps without editing files\n  /go            implement the current plan\n  /undo          restore files and conversation to the last checkpoint\n  /rewind [n]    list checkpoints, or restore checkpoint n\n  /status        model, context usage, session id, plan, and workers\n  /sessions      list saved sessions (this directory marked *)\n  /resume [id]   load a saved session (latest for this directory when no id)\n  /model [name]  show or switch model\n  /login         set API key + model, saved to ~/.cubcoder/config.json\n  /auto [on|off] toggle confirmation prompts\n  /think [on|off] toggle model thinking (off = faster, fewer tokens)\n  /attach <path> attach a document (text, PDF, or image) to your next message\n  /attach        list staged attachments (/attach clear to drop them)\n  /sudo [forget] show or forget the remembered sudo password\n  /label <text>  label this window (sets the terminal title; /label clear to undo)\n  /agents        list worker agents and their status\n  /agent <id>    show one worker's full log\n  /stop <id>     stop a running worker\n  /agents clean  remove all worker worktrees and branches\n  /help          this help\n  exit           quit\n  Esc            interrupt the running turn (conversation kept)\n  Tab            complete /commands and file paths\n  Ctrl-R         search prompt history\n  Ctrl-J         insert a newline (or end a line with \\ and Enter)\n  ↑ / ↓          move between lines; at the top/bottom, previous / next prompt (saved to ~/.cubcoder/history)\n  ← / →          move cursor (Ctrl-A/E start/end, Ctrl-W delete word)\n  Ctrl-C         quit immediately" + reset)
 			continue
 		}
 		snapshotTurn(sess, cwd, line, ag)
@@ -1534,16 +1534,25 @@ func (lr *lineReader) readRune() (rune, error) {
 // instead of dying at column 0 like a bare "\b \b". Runes are assumed one
 // column wide (no wcwidth), the same assumption the echo path has always made.
 func (lr *lineReader) ReadLine(prompt string) (string, error) {
-	fmt.Print(prompt)
 	if !lr.raw {
+		fmt.Print(prompt)
 		return lr.in.ReadString('\n')
 	}
 	width := termWidth(os.Stdin.Fd())
-	if width <= 0 {
+	// boxed frames the input between two horizontal rules, like a chat composer.
+	// It needs a real terminal width to size the rules and to track wrapping, so
+	// an unknown width falls back to the plain, unframed prompt.
+	boxed := width > 0
+	ruleStr := ""
+	if boxed {
+		ruleStr = dim + strings.Repeat("─", width) + reset
+		fmt.Print(ruleStr + "\n")
+	} else {
 		// Unknown width: input never hard-wraps, so wrap-crossing can't be
 		// tracked, but erasing across pasted newlines still works.
 		width = 1 << 30
 	}
+	fmt.Print(prompt)
 	start := visibleWidth(prompt) % width
 	var buf []rune
 	pos := 0
@@ -1552,22 +1561,35 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 	row, col := 0, start // screen cursor, relative to the row input starts on
 	histIdx := len(lr.history)
 	draft := ""
+	// vgoal is the column vertical movement tries to keep across a run of
+	// Up/Down presses; justVertical tracks whether the previous key was one, so
+	// the goal column resets the moment any other key moves or edits the buffer.
+	vgoal := -1
+	justVertical := false
 
 	// echo prints r and advances the tracked cursor. A rune that fills the
 	// last column is followed by an explicit newline so the cursor's position
 	// stays deterministic instead of depending on the terminal's pending-wrap
-	// behavior; the screen then matches layout() rune for rune.
+	// behavior; the screen then matches layout() rune for rune. Each newline is
+	// followed by an erase-to-end-of-line so the row it lands on starts clean:
+	// without it, content that grows onto a new row (a typed newline, a soft
+	// wrap) would land on top of the bottom rule and leave dashes behind it.
+	newline := func() {
+		fmt.Print("\n") // ONLCR (OPOST kept on) adds the carriage return
+		if boxed {
+			fmt.Print("\033[K")
+		}
+		row, col = row+1, 0
+	}
 	echo := func(r rune) {
 		if r == '\n' {
-			fmt.Print("\n") // ONLCR (OPOST kept on) adds the carriage return
-			row, col = row+1, 0
+			newline()
 			return
 		}
 		fmt.Print(string(r))
 		col++
 		if col >= width {
-			fmt.Print("\n")
-			row, col = row+1, 0
+			newline()
 		}
 	}
 	// layout is the screen position of the cursor after n runes of buf,
@@ -1598,6 +1620,39 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 		fmt.Printf("\033[%dG", nc+1) // CHA is 1-based
 		row, col = nr, nc
 	}
+	// drawBottomRule draws the rule on the first empty row below the input,
+	// clears everything from there down (so a shrinking input leaves no stale
+	// rows), and leaves the cursor at column 0 of the rule row, which it returns.
+	// When the last glyph filled the width exactly, echo's wrap newline already
+	// opened an empty row, so the rule lands there instead of after a blank line.
+	// The trailing CR defuses any pending wrap from a full-width rule.
+	drawBottomRule := func(collapse bool) int {
+		er, ec := layout(len(buf))
+		moveTo(er, ec)
+		// collapse (submit only) reuses the empty wrap row when the last glyph
+		// filled the width exactly; while typing, the cursor still lives on that
+		// row, so the rule goes one line below it instead.
+		if !(collapse && ec == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n') {
+			fmt.Print("\n")
+			er++
+		}
+		row, col = er, 0
+		fmt.Print("\033[J")
+		fmt.Print(ruleStr)
+		fmt.Print("\r")
+		row, col = er, 0
+		return er
+	}
+	// refreshBottom repaints the bottom rule under the current input and returns
+	// the cursor to pos. It is a no-op without a box, and is skipped mid-paste so
+	// a large paste repaints the rule once at the end rather than per rune.
+	refreshBottom := func() {
+		if !boxed || paste {
+			return
+		}
+		drawBottomRule(false)
+		moveTo(layout(pos))
+	}
 	// redrawFrom reprints buf[from:] and clears leftover glyphs from a
 	// previously longer line, then parks the cursor at pos.
 	redrawFrom := func(from int) {
@@ -1610,6 +1665,27 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 		}
 		fmt.Print("\033[J")
 		moveTo(layout(pos))
+		refreshBottom()
+	}
+	// endInput parks the cursor on a fresh line just below the input, ready for
+	// whatever prints next (the model's reply, a completion list). When the last
+	// glyph filled the terminal width exactly, echo already emitted the wrapping
+	// newline, so the cursor is on that fresh line and a second newline would
+	// leave a blank line behind. Skip it in that case.
+	endInput := func() {
+		if boxed {
+			rr := drawBottomRule(true)
+			fmt.Print("\n")
+			row, col = rr+1, 0
+			return
+		}
+		r, c := layout(len(buf))
+		moveTo(r, c)
+		if c == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n' {
+			return
+		}
+		fmt.Print("\n")
+		row, col = r+1, 0
 	}
 	setBuf := func(s string) {
 		moveTo(0, start)
@@ -1620,12 +1696,14 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			echo(x)
 		}
 		fmt.Print("\033[J")
+		refreshBottom()
 	}
 	insert := func(r rune) {
 		if pos == len(buf) {
 			buf = append(buf, r)
 			pos++
 			echo(r)
+			refreshBottom()
 			return
 		}
 		buf = append(buf, 0)
@@ -1657,6 +1735,52 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			return
 		}
 		setBuf(lr.history[histIdx])
+	}
+	// moveVertical walks the cursor one screen row up (dir -1) or down (dir +1)
+	// within the buffer, landing at the column nearest vgoal. It reports false
+	// when there is no row that way (the cursor is already on the first or last
+	// row), which is the caller's cue to fall through to history instead. keep
+	// says whether this continues a run of vertical moves, so the goal column
+	// holds steady across several presses even over short lines.
+	moveVertical := func(dir int, keep bool) bool {
+		cr, cc := layout(pos)
+		if !keep || vgoal < 0 {
+			vgoal = cc
+		}
+		target := cr + dir
+		if target < 0 {
+			return false
+		}
+		maxRow, _ := layout(len(buf))
+		if target > maxRow {
+			return false
+		}
+		// Pick the index on the target row with the greatest column not past
+		// vgoal (clamps to the end of a short line); fall back to the row's first
+		// index when vgoal sits left of where the row starts (row 0's prompt).
+		best, bestCol := -1, -1
+		first := -1
+		for i := 0; i <= len(buf); i++ {
+			r, c := layout(i)
+			if r != target {
+				continue
+			}
+			if first < 0 {
+				first = i
+			}
+			if c <= vgoal && c > bestCol {
+				best, bestCol = i, c
+			}
+		}
+		if best < 0 {
+			best = first
+		}
+		if best < 0 {
+			return false
+		}
+		pos = best
+		moveTo(layout(pos))
+		return true
 	}
 	deleteWord := func() {
 		if pos == 0 {
@@ -1738,7 +1862,9 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 				}
 				_ = lr.readEscape()
 			case r == '\r':
-				fmt.Print("\n")
+				// Redraw the draft so the cursor tracking is truthful again; the
+				// caller swaps in the accepted command and closes the input.
+				restore()
 				return lastMatch, true
 			case r == 0x07: // Ctrl-G cancel
 				restore()
@@ -1793,14 +1919,15 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			}
 			return "", err
 		}
+		wasVertical := justVertical
+		justVertical = false
 		switch {
 		case r == 0x1b: // ESC: the Escape key, a paste marker, or another sequence
 			// A bare Escape returns errEsc so callers can act on it. Before this,
 			// readEscape blocked on the next byte and silently swallowed the
 			// user's following keystroke as a phantom "sequence body".
 			if lr.bareEsc() {
-				moveTo(layout(len(buf)))
-				fmt.Print("\n")
+				endInput()
 				return "", errEsc
 			}
 			seq := lr.readEscape()
@@ -1809,15 +1936,24 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 				paste = true
 			case pasteEnd:
 				paste = false
+				refreshBottom() // paste suppressed per-rune repaints; do one now
 			default:
 				if paste {
 					break
 				}
 				switch seq {
-				case "[A", "OA": // up
-					goHistory(-1)
-				case "[B", "OB": // down
-					goHistory(1)
+				case "[A", "OA": // up: move up a line, else recall older history
+					if moveVertical(-1, wasVertical) {
+						justVertical = true
+					} else {
+						goHistory(-1)
+					}
+				case "[B", "OB": // down: move down a line, else recall newer history
+					if moveVertical(1, wasVertical) {
+						justVertical = true
+					} else {
+						goHistory(1)
+					}
 				case "[C", "OC": // right
 					if pos < len(buf) {
 						pos++
@@ -1864,8 +2000,7 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 				insert('\n')
 				continue
 			}
-			moveTo(layout(len(buf)))
-			fmt.Print("\n")
+			endInput()
 			return string(buf), nil
 		case r == '\t':
 			if paste {
@@ -1890,8 +2025,7 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 				fmt.Print("\a")
 				continue
 			}
-			moveTo(layout(len(buf)))
-			fmt.Print("\n")
+			endInput()
 			shown := matches
 			if len(shown) > 40 {
 				shown = shown[:40]
@@ -1902,19 +2036,26 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			if len(matches) > 40 {
 				fmt.Printf("%s  … %d more%s\n", dim, len(matches)-40, reset)
 			}
+			if boxed {
+				fmt.Print(ruleStr + "\n")
+			}
 			fmt.Print(prompt)
 			row, col = 0, start
 			for _, x := range buf {
 				echo(x)
 			}
 			moveTo(layout(pos))
+			refreshBottom()
 		case r == 0x12: // Ctrl-R: reverse history search
 			if paste {
 				continue
 			}
 			if s, ok := runISearch(); ok {
+				setBuf(s) // render the accepted command on the prompt line
+				endInput()
 				return s, nil
 			}
+			refreshBottom() // cancelled: repaint the rule under the restored draft
 		case r == 0x7f || r == '\b': // backspace
 			if !paste && pos > 0 {
 				buf = append(buf[:pos-1], buf[pos:]...)
