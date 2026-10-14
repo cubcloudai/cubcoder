@@ -16,7 +16,7 @@ var bear string
 
 // artWidth is the rendered width of the mascot in terminal columns. The art is
 // generated at this fixed width, so the title line below is centered to match.
-const artWidth = 34
+const artWidth = 17
 
 const (
 	orange = "\033[38;2;240;125;0m" // CubCloud brand orange #F07D00
