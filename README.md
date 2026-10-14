@@ -24,6 +24,16 @@ chmod +x cc_update.sh
 ./cc_update.sh
 ```
 
+On Windows, use the PowerShell updater instead (installs `cubcoder.exe` to
+`%LOCALAPPDATA%\cubcoder`, no admin needed):
+
+```powershell
+iwr https://raw.githubusercontent.com/cubcloudai/cubcoder/main/cc_update.ps1 -OutFile cc_update.ps1
+powershell -ExecutionPolicy Bypass -File cc_update.ps1
+```
+
+WSL uses the Linux binary via `cc_update.sh`.
+
 ## Build
 
 ```bash

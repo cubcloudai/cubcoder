@@ -24,7 +24,7 @@ test:
 	go test ./...
 
 ## cross: build binaries for common targets into dist/
-cross: dist/$(BINARY)-linux-amd64 dist/$(BINARY)-linux-arm64 dist/$(BINARY)-darwin-arm64 dist/$(BINARY)-darwin-amd64
+cross: dist/$(BINARY)-linux-amd64 dist/$(BINARY)-linux-arm64 dist/$(BINARY)-darwin-arm64 dist/$(BINARY)-darwin-amd64 dist/$(BINARY)-windows-amd64.exe dist/$(BINARY)-windows-arm64.exe
 
 dist/$(BINARY)-linux-amd64: $(GOFILES)
 	GOOS=linux GOARCH=amd64 $(GOBUILD) -o $@ .
@@ -34,6 +34,11 @@ dist/$(BINARY)-darwin-arm64: $(GOFILES)
 	GOOS=darwin GOARCH=arm64 $(GOBUILD) -o $@ .
 dist/$(BINARY)-darwin-amd64: $(GOFILES)
 	GOOS=darwin GOARCH=amd64 $(GOBUILD) -o $@ .
+# Windows binaries carry the .exe extension Windows needs to run them.
+dist/$(BINARY)-windows-amd64.exe: $(GOFILES)
+	GOOS=windows GOARCH=amd64 $(GOBUILD) -o $@ .
+dist/$(BINARY)-windows-arm64.exe: $(GOFILES)
+	GOOS=windows GOARCH=arm64 $(GOBUILD) -o $@ .
 
 ## dist: the binary client VMs run (linux/amd64)
 dist: dist/$(BINARY)-linux-amd64

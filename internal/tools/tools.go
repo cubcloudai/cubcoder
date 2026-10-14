@@ -18,7 +18,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"cubcoder/internal/provider"
@@ -960,16 +959,13 @@ func commandEnv() []string {
 // returns its combined output. This is the default for worker agents and
 // non-tty sessions.
 func runCaptured(ctx context.Context, root, command string, timeout time.Duration) (string, error) {
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	// shellCmd runs the command line through the platform shell and, on Unix,
+	// puts the child in its own process group so the default cancel (which kills
+	// only the shell) doesn't leave its children — a test runner, a server —
+	// alive and holding the output pipes. On timeout or Esc the whole group dies.
+	cmd := shellCmd(ctx, command)
 	cmd.Dir = root // run in this agent's directory (its worktree)
 	cmd.Env = commandEnv()
-	// Run the command in its own process group and kill the whole group
-	// on timeout. The default cancel kills only sh, leaving its children
-	// (a test runner, a server) alive and holding the output pipes.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
 	cmd.WaitDelay = commandWaitDelay
 	out, err := cmd.CombinedOutput()
 	code := 0
