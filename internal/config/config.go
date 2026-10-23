@@ -70,6 +70,11 @@ type FileConfig struct {
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
 	Profiles map[string]Profile `json:"profiles,omitempty"`
+
+	// LastProfile is the profile last switched to or saved in the REPL. On the
+	// next launch, when no -profile flag is given, cubcoder restores it so the
+	// session reopens on the backend the user last chose instead of the defaults.
+	LastProfile string `json:"last_profile,omitempty"`
 }
 
 // Profile is a saved backend: the endpoint, model, and key(s) that together

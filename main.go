@@ -179,15 +179,24 @@ flags:
 		return
 	}
 
-	cfg := config.Load(*url, *key, *model, *anthKey, *profile, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes, *noThinking)
+	// When no -profile is given, restore the one last used in the REPL so the
+	// session reopens on the backend the user last chose. An explicit -profile
+	// always wins; a stale saved name (profile since deleted) is ignored silently.
+	fileCfg, _ := config.LoadFile()
+	profileName, restoredLast := resolveProfile(*profile, fileCfg)
+	cfg := config.Load(*url, *key, *model, *anthKey, profileName, *maxTokens, *ctxLimit, *maxIters, *cmdTimeout, *yes, *noThinking)
 	// Track the active profile for /status and /profile; warn (but continue on
 	// defaults) if one was named at launch that the config file doesn't define.
 	activeProfile := ""
-	if *profile != "" {
-		if config.HasProfile(*profile) {
-			activeProfile = *profile
+	if profileName != "" {
+		if config.HasProfile(profileName) {
+			activeProfile = profileName
+			if restoredLast {
+				fmt.Fprintf(os.Stderr, "%susing profile %q (last used; -profile overrides, /profile switches)%s\n", dim, profileName, reset)
+			}
 		} else {
-			fmt.Fprintf(os.Stderr, "%swarning: no profile %q — using defaults (/profile save %s to create it)%s\n", red, *profile, *profile, reset)
+			// Only an explicit flag warns; restoredLast is already guarded to exist.
+			fmt.Fprintf(os.Stderr, "%swarning: no profile %q — using defaults (/profile save %s to create it)%s\n", red, profileName, profileName, reset)
 		}
 	}
 	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
@@ -556,6 +565,9 @@ flags:
 				cfg.Model = want
 				ag.Provider = np
 				activeProfile = arg
+				if err := rememberLastProfile(arg); err != nil {
+					fmt.Printf("%snote: couldn't save last-used profile: %v%s\n", dim, err, reset)
+				}
 				fmt.Printf("%sswitched → %s [%s] %s%s\n", dim, arg, np.Name(), cfg.BaseURL, reset)
 			}
 			continue
@@ -998,6 +1010,35 @@ func saveProfile(name string, cfg config.Config) error {
 		APIKey:       cfg.APIKey,
 		AnthropicKey: cfg.AnthropicKey,
 	}
+	fc.LastProfile = name // saving makes it the active profile; remember it too
+	_, err = fc.Save()
+	return err
+}
+
+// resolveProfile picks the profile to launch with. An explicit flag always
+// wins. With no flag, it restores fc.LastProfile when that profile still exists,
+// reporting restored=true so the caller can note the restore. A blank flag with
+// no (or a stale) saved last-profile yields "", restored=false (plain defaults).
+func resolveProfile(flagProfile string, fc config.FileConfig) (name string, restored bool) {
+	if flagProfile != "" {
+		return flagProfile, false
+	}
+	if fc.LastProfile == "" {
+		return "", false
+	}
+	if _, ok := fc.Profiles[fc.LastProfile]; !ok {
+		return "", false
+	}
+	return fc.LastProfile, true
+}
+
+// rememberLastProfile records name as the profile to restore on next launch.
+func rememberLastProfile(name string) error {
+	fc, err := config.LoadFile()
+	if err != nil {
+		return err
+	}
+	fc.LastProfile = name
 	_, err = fc.Save()
 	return err
 }
@@ -1012,6 +1053,9 @@ func removeProfile(name string) error {
 		return fmt.Errorf("no profile %q", name)
 	}
 	delete(fc.Profiles, name)
+	if fc.LastProfile == name {
+		fc.LastProfile = "" // don't try to restore a profile that no longer exists
+	}
 	_, err = fc.Save()
 	return err
 }
@@ -1941,6 +1985,19 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 		moveTo(layout(pos))
 		return true
 	}
+	backspace := func() {
+		if pos > 0 {
+			buf = append(buf[:pos-1], buf[pos:]...)
+			pos--
+			redrawFrom(pos)
+		}
+	}
+	deleteForward := func() {
+		if pos < len(buf) {
+			buf = append(buf[:pos], buf[pos+1:]...)
+			redrawFrom(pos)
+		}
+	}
 	deleteWord := func() {
 		if pos == 0 {
 			return
@@ -2130,12 +2187,23 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 					pos = len(buf)
 					moveTo(layout(pos))
 				case "[3~": // delete
-					if pos < len(buf) {
-						buf = append(buf[:pos], buf[pos+1:]...)
-						redrawFrom(pos)
-					}
+					deleteForward()
 				case "[13;2~", "[13;2u", "[27;2;13~": // Shift-Enter (xterm/kitty)
 					insert('\n')
+				default:
+					// Terminals with the kitty keyboard protocol or xterm
+					// modifyOtherKeys report editing keys as CSI-u / CSI-~ sequences
+					// (optionally with a modifier field) instead of a bare byte, so a
+					// plain Backspace can arrive as "[127u" and a modified Delete as
+					// "[3;5~". Without these the keys did nothing and, on some
+					// terminals, leaked their bytes onto the line. Match the family so
+					// they still edit.
+					switch csiEditKey(seq) {
+					case "bs":
+						backspace()
+					case "del":
+						deleteForward()
+					}
 				}
 			}
 		case r == '\r' || r == '\n':
@@ -2216,10 +2284,8 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			}
 			refreshBottom() // cancelled: repaint the rule under the restored draft
 		case r == 0x7f || r == '\b': // backspace
-			if !paste && pos > 0 {
-				buf = append(buf[:pos-1], buf[pos:]...)
-				pos--
-				redrawFrom(pos)
+			if !paste {
+				backspace()
 			}
 		case r == 0x01: // Ctrl-A: start of line
 			if !paste {
@@ -2250,6 +2316,42 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 			insert(r)
 		}
 	}
+}
+
+// csiEditKey classifies a CSI sequence body (what readEscape returns, e.g.
+// "[127u", "[127;5u", "[27;1;127~", or "[3;5~") as a backspace ("bs"), a forward
+// delete ("del"), or neither (""). It covers the kitty keyboard protocol (CSI
+// <codepoint> ;mod? u) and xterm modifyOtherKeys (CSI 27;mod;<codepoint> ~) as
+// well as the classic modified tilde keys, so terminals that report editing keys
+// as escape sequences instead of bare control bytes still edit the line.
+func csiEditKey(seq string) string {
+	if len(seq) < 2 || seq[0] != '[' {
+		return ""
+	}
+	term := seq[len(seq)-1]
+	fields := strings.Split(seq[1:len(seq)-1], ";")
+	num := func(s string) int { n, _ := strconv.Atoi(s); return n }
+	switch term {
+	case 'u': // kitty: the first field is the key's unicode codepoint
+		switch num(fields[0]) {
+		case 127, 8: // DEL, BS
+			return "bs"
+		}
+	case '~':
+		// modifyOtherKeys wraps the codepoint as CSI 27 ; mod ; <cp> ~.
+		if len(fields) >= 3 && num(fields[0]) == 27 {
+			switch num(fields[len(fields)-1]) {
+			case 127, 8:
+				return "bs"
+			}
+			return ""
+		}
+		// Otherwise the first field is a classic tilde key number (3 = Delete).
+		if num(fields[0]) == 3 {
+			return "del"
+		}
+	}
+	return ""
 }
 
 // visibleWidth counts the columns a prompt occupies: ANSI escape sequences are
