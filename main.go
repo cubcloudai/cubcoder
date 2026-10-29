@@ -149,6 +149,7 @@ func main() {
 		cmdTimeout  = flag.Int("command-timeout", 0, "default run_command timeout in seconds (env CUBCODER_COMMAND_TIMEOUT; default 120)")
 		yes         = flag.Bool("yes", false, "auto-approve file writes and commands (no prompts)")
 		noThinking  = flag.Bool("no-thinking", false, "disable model reasoning/thinking — faster, fewer tokens (env CUBCODER_NO_THINKING; toggle in the REPL with /think)")
+		shellName   = flag.String("shell", "", "Windows shell for run_command: bash (Git Bash), cmd, or pwsh (env CUBCODER_SHELL; default auto — Git Bash if present, else cmd). No effect on Unix.")
 		label       = flag.String("label", "", "label this window: set the terminal title (also /label in the REPL)")
 		contFlag    = flag.Bool("continue", false, "resume the most recent session started in this directory")
 		resumeID    = flag.String("resume", "", "resume a saved session by id (or unique prefix; see `cubcoder sessions`)")
@@ -157,6 +158,10 @@ func main() {
 	)
 	var attachPaths stringList
 	flag.Var(&attachPaths, "attach", "attach a document (text, PDF, or image) to the first prompt; repeatable (also /attach in the REPL)")
+	var allowPaths stringList
+	flag.Var(&allowPaths, "allow-path", "extend the workspace: a directory the agent may read/write without prompting; repeatable")
+	var protectPaths stringList
+	flag.Var(&protectPaths, "protect", "glob the write tools refuse to modify (locked tests, generated files); repeatable. Adds to config protected_paths")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `cubcoder — local coding agent
 
@@ -202,6 +207,27 @@ flags:
 	tools.SetSearchURL(cfg.SearchURL) // empty keeps the built-in default
 	// Before any registry is built: the run_command description quotes the default.
 	tools.SetCommandTimeout(time.Duration(cfg.CommandTimeout) * time.Second)
+	// Windows shell selection (no effect on Unix): flag, then env, else auto.
+	shellChoice := *shellName
+	if shellChoice == "" {
+		shellChoice = os.Getenv("CUBCODER_SHELL")
+	}
+	tools.SetShell(shellChoice)
+	// Write-protected globs: config protected_paths plus any -protect flags.
+	if fc, err := config.LoadFile(); err == nil {
+		tools.SetProtectedPaths(append(append([]string{}, fc.ProtectedPaths...), protectPaths...))
+	} else {
+		tools.SetProtectedPaths(protectPaths)
+	}
+	// Secret paths the read/write tools refuse outright: cubcoder's own config
+	// (API keys) and session transcripts. Independent of the workspace, so
+	// launching in $HOME cannot expose them (CC-11). The config and session code
+	// reaches these directly, not through the tools, so profiles still work.
+	tools.SetSecretPaths(cubcoderSecretPaths())
+	// Backstop: scrub the live keys from any session before it is written, in
+	// case one reaches the transcript by another route (an env dump, an error
+	// body). The closure reads cfg live, so it tracks /login and /profile.
+	session.SecretsFunc = func() []string { return []string{cfg.APIKey, cfg.AnthropicKey} }
 
 	// Window label: the terminal title is the highest, most persistent spot we
 	// can put text — it survives scrollback and shows in the window manager.
@@ -225,6 +251,20 @@ flags:
 	// plain agent rooted at its worktree, auto-approving (it can't prompt), with
 	// its own provider; the coordinator attaches logging hooks.
 	cwd, _ := os.Getwd()
+	// A -yes run auto-approves every write and command, so starting it in $HOME
+	// or at a filesystem root — where the workspace would swallow the user's
+	// whole account — is refused (CC-11). cd into the project, or drop -yes to
+	// approve interactively.
+	if cfg.AutoApprove {
+		if home, err := os.UserHomeDir(); err == nil && sameDir(cwd, home) {
+			fmt.Fprintf(os.Stderr, "%serror: -yes refuses to run in your home directory (%s); cd into a project first, or drop -yes%s\n", red, cwd, reset)
+			os.Exit(1)
+		}
+		if filepath.Dir(cwd) == cwd {
+			fmt.Fprintf(os.Stderr, "%serror: -yes refuses to run at a filesystem root (%s); cd into a project first, or drop -yes%s\n", red, cwd, reset)
+			os.Exit(1)
+		}
+	}
 	// An agents.md in the working directory carries repo-specific instructions.
 	// It rides the system prompt so it survives /reset and compaction. Workers
 	// load it from their own worktree: a tracked agents.md is checked out there.
@@ -250,18 +290,30 @@ flags:
 	// (piped stdin, output redirected) commands stay captured and
 	// non-interactive. Worker agents are never interactive — they run
 	// concurrently and must not touch the terminal.
+	// The workspace boundary the lead may touch without asking: the git root
+	// (so a run started in a subfolder still covers the whole repo) or the
+	// start folder when it isn't a repo, plus any -allow-path directories.
+	// Access outside it is gated by the registry's Guard — prompted when
+	// interactive, denied with a hint in a one-shot run. This is what keeps a
+	// -yes run from writing or deleting outside the project (CC-5).
+	workspace := []string{cwd}
+	if top, err := checkpoint.Toplevel(cwd); err == nil {
+		workspace = append(workspace, top)
+	}
+	workspace = append(workspace, allowPaths...)
+
 	var leadTools *tools.Registry
 	var con *tools.Console // non-nil only for the interactive lead session
 	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
 		con = &tools.Console{Out: os.Stdout}
-		leadTools = tools.NewInteractive("", con)
+		leadTools = tools.NewGuarded(workspace, con)
 	} else {
-		leadTools = tools.New()
+		leadTools = tools.NewGuarded(workspace, nil)
 	}
 	for _, t := range orchestrator.Tools(coord) {
 		leadTools.Register(t)
 	}
-	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agentsBlock)
+	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agent.GuardrailRules+agentsBlock)
 	if cfg.MaxIters > 0 {
 		ag.MaxIters = cfg.MaxIters
 	}
@@ -294,6 +346,31 @@ flags:
 		con.Interrupt = func() {
 			if activeCancel != nil {
 				activeCancel()
+			}
+		}
+		// Workspace-boundary grant. Distinct from the per-call allow prompt: it
+		// asks whether the agent may reach a path outside the workspace at all,
+		// for read or write, and the answer is cached for the session. Neither
+		// -yes nor "a=always" silences it.
+		con.AskAccess = func(verb, path string) tools.Grant {
+			stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
+			defer activeEsc.Resume()
+			fmt.Printf("%scubcoder wants %s access outside the workspace:%s\n  %s\n",
+				yellow, strings.ToUpper(verb), reset, path)
+			line, err := stdin.ReadLine(fmt.Sprintf("%sgrant %s access? [y=once, d=this dir, N=deny] %s", green, verb, reset))
+			if errors.Is(err, errEsc) {
+				if activeCancel != nil {
+					activeCancel()
+				}
+				return tools.GrantNone
+			}
+			switch strings.ToLower(strings.TrimSpace(line)) {
+			case "y", "yes", "o", "once":
+				return tools.GrantOnce
+			case "d", "dir":
+				return tools.GrantDir
+			default:
+				return tools.GrantNone
 			}
 		}
 	}
@@ -402,9 +479,13 @@ flags:
 	if args := flag.Args(); len(args) > 0 {
 		prompt := strings.Join(args, " ")
 		snapshotTurn(sess, cwd, prompt, ag)
-		run(ag, stdin, ui, prompt)
+		err := run(ag, stdin, ui, prompt)
 		persist()
 		reportExit(coord)
+		if code := exitCode(err); code != 0 {
+			title.Clear() // os.Exit skips the deferred cleanup
+			os.Exit(code)
+		}
 		return
 	}
 
@@ -984,6 +1065,38 @@ func orDefault(v, def string) string {
 	return v
 }
 
+// cubcoderSecretPaths lists the files and directories holding cubcoder's own
+// keys and transcripts, for tools.SetSecretPaths. It covers the config file and
+// the sessions directory (which $CUBCODER_CONFIG / $CUBCODER_SESSIONS may put
+// outside the default home) and the ~/.cubcoder directory that holds them by
+// default, so a relocated config and the default layout are both off-limits.
+func cubcoderSecretPaths() []string {
+	var paths []string
+	if p, err := config.Path(); err == nil {
+		paths = append(paths, p)
+	}
+	if d, err := session.Dir(); err == nil {
+		paths = append(paths, d)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		paths = append(paths, filepath.Join(home, ".cubcoder"))
+	}
+	return paths
+}
+
+// sameDir reports whether two paths name the same directory, resolving symlinks
+// when it can (so /home/x and a /Users/x symlink match) and falling back to a
+// lexical compare.
+func sameDir(a, b string) bool {
+	if ra, err := filepath.EvalSymlinks(a); err == nil {
+		a = ra
+	}
+	if rb, err := filepath.EvalSymlinks(b); err == nil {
+		b = rb
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
 // loadProfile reads one saved profile from the config file.
 func loadProfile(name string) (config.Profile, bool) {
 	fc, err := config.LoadFile()
@@ -1417,13 +1530,17 @@ var activeEsc *escWatcher
 // pump goroutine, which the command joins before its tool returns.
 var activeCancel context.CancelFunc
 
-func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) {
-	runTurn(ag, in, ui, func(ctx context.Context) error {
+func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
+	return runTurn(ag, in, ui, func(ctx context.Context) error {
 		return ag.Run(ctx, input)
 	})
 }
 
-func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Context) error) {
+// runTurn drives one turn and returns the turn's error (nil on success,
+// context.Canceled on interrupt, *agent.MaxItersError at the iteration cap, or
+// an API/auth/tool error). Interactive callers ignore it; the one-shot path
+// maps it to the process exit code (exitCode).
+func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Context) error) error {
 	ctx := context.Background()
 	// Esc-to-interrupt needs the raw-mode REPL: off a tty (one-shot, piped)
 	// there is no live keystroke stream to watch, and Ctrl-C already covers
@@ -1461,6 +1578,25 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 		ui.printFooter(elapsed, before, after, window)
 	}
 	notifyTurnDone(elapsed)
+	return err
+}
+
+// exitCode maps a one-shot turn's error to a process exit code so scripts and
+// CI can tell outcomes apart (CC-4). 0 success; 130 interrupted; 3 the
+// iteration cap was hit before finishing; 1 any other error (API, auth,
+// gateway, fatal tool). Usage errors exit 2 via the flag package earlier.
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, context.Canceled):
+		return 130
+	}
+	var me *agent.MaxItersError
+	if errors.As(err, &me) {
+		return 3
+	}
+	return 1
 }
 
 func snapshotTurn(sess *session.Session, cwd, prompt string, ag *agent.Agent) {

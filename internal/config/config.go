@@ -67,6 +67,10 @@ type FileConfig struct {
 	AnthropicBaseURL string `json:"anthropic_base_url,omitempty"`
 	SearchURL        string `json:"search_url,omitempty"`
 
+	// ProtectedPaths are glob patterns the write tools refuse to modify (locked
+	// tests, generated files). A slashless pattern matches a basename anywhere.
+	ProtectedPaths []string `json:"protected_paths,omitempty"`
+
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
 	Profiles map[string]Profile `json:"profiles,omitempty"`

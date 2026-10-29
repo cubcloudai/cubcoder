@@ -9,6 +9,7 @@
 package session
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -78,6 +79,30 @@ func (s *Session) NextCheckpointN() int {
 // pruned on every save so the directory can't grow without bound.
 const keep = 100
 
+// SecretsFunc, when set, returns the API keys currently in use. Save scrubs any
+// of them from the serialized session before writing, so a key that reached the
+// transcript (an env dump, a gateway error body, a model echo) is not persisted
+// in plaintext (CC-11). main wires it to the live config, so it tracks key
+// changes from /login and /profile. The read tools already refuse cubcoder's
+// own config, so this is a backstop for keys that arrive by other routes.
+var SecretsFunc func() []string
+
+// redactSecrets replaces each known API key in data with a placeholder. Keys
+// shorter than 8 bytes are skipped, so a blank or trivial value can't blank out
+// unrelated text.
+func redactSecrets(data []byte) []byte {
+	if SecretsFunc == nil {
+		return data
+	}
+	for _, s := range SecretsFunc() {
+		if len(s) < 8 {
+			continue
+		}
+		data = bytes.ReplaceAll(data, []byte(s), []byte("[REDACTED]"))
+	}
+	return data
+}
+
 // Dir returns the sessions directory, honoring $CUBCODER_SESSIONS.
 func Dir() (string, error) {
 	if d := os.Getenv("CUBCODER_SESSIONS"); d != "" {
@@ -124,6 +149,7 @@ func (s *Session) Save() error {
 	if err != nil {
 		return err
 	}
+	data = redactSecrets(data)
 	final := filepath.Join(dir, s.ID+".json")
 	tmp, err := os.CreateTemp(dir, "."+s.ID+".*.tmp")
 	if err != nil {

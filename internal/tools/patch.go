@@ -17,7 +17,7 @@ type Change struct {
 	dest string // resolved write path (jailed)
 }
 
-func applyPatch(root string) *Tool {
+func applyPatch(root string, g *Guard) *Tool {
 	return &Tool{
 		Name: "apply_patch",
 		Description: `Apply a patch to one or more files. Prefer this over edit_file for existing files: matching is whitespace- and indent-tolerant, and one call can change several files. Format:
@@ -48,6 +48,24 @@ A standard unified diff (--- a/ +++ b/) is also accepted. Do not include read_fi
 			changes, err := PlanPatch(root, a.Patch)
 			if err != nil {
 				return "", err
+			}
+			// Authorize every target before writing any: a patch that touches a
+			// file outside the workspace needs a grant, and we must not apply
+			// part of it before discovering the boundary.
+			for _, c := range changes {
+				dest := c.dest
+				if dest == "" {
+					dest = c.Path
+				}
+				if isSecret(dest) {
+					return "", secretErr(c.Path)
+				}
+				if isProtected(dest) {
+					return "", protectedErr(c.Path)
+				}
+				if err := g.authorize(dest, true); err != nil {
+					return "", err
+				}
 			}
 			for _, c := range changes {
 				if err := commitChange(c); err != nil {

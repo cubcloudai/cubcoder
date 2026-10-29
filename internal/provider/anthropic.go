@@ -191,7 +191,7 @@ func (a *Anthropic) Chat(ctx context.Context, messages []Message, tools []ToolSc
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("claude returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, statusError("claude", resp.StatusCode, raw, a.APIKey)
 	}
 
 	return a.parseStream(resp.Body, onText)

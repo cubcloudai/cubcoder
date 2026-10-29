@@ -160,6 +160,11 @@ type Console struct {
 	// during a long interactive command would be swallowed by the command's
 	// stdin and the interrupt would silently do nothing.
 	Interrupt func()
+	// AskAccess, when set, prompts the user to grant the lead agent read or
+	// write access to a path outside the workspace boundary (see Guard). verb
+	// is "read" or "write"; path is the absolute path. Nil disables prompting,
+	// so out-of-bounds access is denied.
+	AskAccess func(verb, path string) Grant
 
 	mu     sync.Mutex
 	sudoPW []byte // session sudo password; memory only, never persisted
@@ -218,24 +223,33 @@ func New() *Registry { return NewIn("") }
 // its git worktree. Commands still run with the worktree as cwd but are not
 // themselves path-jailed (the shell can reach anywhere). Use NewInteractive
 // to allow terminal input.
-func NewIn(root string) *Registry { return newRegistry(root, nil) }
+func NewIn(root string) *Registry { return newRegistry(root, nil, nil) }
 
 // NewInteractive is NewIn with a Console attached, so commands that prompt for
 // input can be answered from the terminal. Used for the lead agent in an
 // interactive session on a tty.
-func NewInteractive(root string, con *Console) *Registry { return newRegistry(root, con) }
+func NewInteractive(root string, con *Console) *Registry { return newRegistry(root, con, nil) }
 
-func newRegistry(root string, con *Console) *Registry {
+// NewGuarded builds the lead agent's registry: tools operate on the process
+// working directory (root ""), but a workspace-boundary Guard gates access to
+// paths outside roots, prompting through con (or denying when con is nil, e.g.
+// a one-shot run). Unlike NewIn's hard jail, this lets the lead reach outside
+// the workspace once the user grants it. See Guard.
+func NewGuarded(roots []string, con *Console) *Registry {
+	return newRegistry("", con, newGuard(roots, con))
+}
+
+func newRegistry(root string, con *Console, g *Guard) *Registry {
 	r := &Registry{tools: map[string]*Tool{}}
-	r.register(readFile(root))
-	r.register(listDir(root))
-	r.register(searchCode(root))
-	r.register(gitDiff(root))
+	r.register(readFile(root, g))
+	r.register(listDir(root, g))
+	r.register(searchCode(root, g))
+	r.register(gitDiff(root, g))
 	r.register(webSearch())
 	r.register(fetchURL())
-	r.register(writeFile(root))
-	r.register(applyPatch(root))
-	r.register(editFile(root))
+	r.register(writeFile(root, g))
+	r.register(applyPatch(root, g))
+	r.register(editFile(root, g))
 	r.register(runCommand(root, con))
 	return r
 }
@@ -379,7 +393,7 @@ func inRoot(rel string) bool {
 
 // ---- read_file ----
 
-func readFile(root string) *Tool {
+func readFile(root string, g *Guard) *Tool {
 	rich := func(_ context.Context, args string) (string, []provider.Image, error) {
 		var a struct {
 			Path   string `json:"path"`
@@ -391,6 +405,12 @@ func readFile(root string) *Tool {
 		}
 		full, err := resolve(root, a.Path)
 		if err != nil {
+			return "", nil, err
+		}
+		if isSecret(full) {
+			return "", nil, secretErr(a.Path)
+		}
+		if err := g.authorize(full, false); err != nil {
 			return "", nil, err
 		}
 		data, err := os.ReadFile(full)
@@ -433,7 +453,7 @@ func readFile(root string) *Tool {
 		if end < len(lines) {
 			fmt.Fprintf(&b, "... (%d more lines; call again with offset=%d)\n", len(lines)-end, end+1)
 		}
-		return b.String(), nil, nil
+		return wrapUntrusted("file "+a.Path, b.String()), nil, nil
 	}
 	return &Tool{
 		Name:        "read_file",
@@ -453,7 +473,7 @@ func readFile(root string) *Tool {
 
 // ---- list_dir ----
 
-func listDir(root string) *Tool {
+func listDir(root string, g *Guard) *Tool {
 	return &Tool{
 		Name:        "list_dir",
 		Description: "List directory contents. Directories are suffixed with /.",
@@ -470,6 +490,12 @@ func listDir(root string) *Tool {
 			}
 			full, err := resolve(root, a.Path)
 			if err != nil {
+				return "", err
+			}
+			if isSecret(full) {
+				return "", secretErr(a.Path)
+			}
+			if err := g.authorize(full, false); err != nil {
 				return "", err
 			}
 			entries, err := os.ReadDir(full)
@@ -495,7 +521,7 @@ func listDir(root string) *Tool {
 
 // ---- search_code (ripgrep) ----
 
-func searchCode(root string) *Tool {
+func searchCode(root string, g *Guard) *Tool {
 	return &Tool{
 		Name:        "search_code",
 		Description: "Search the working directory with ripgrep. Returns path:line:text matches.",
@@ -514,13 +540,24 @@ func searchCode(root string) *Tool {
 			if a.Path == "" {
 				a.Path = "."
 			}
+			if err := g.authorize(a.Path, false); err != nil {
+				return "", err
+			}
+			if full, err := resolve(root, a.Path); err == nil && isSecret(full) {
+				return "", secretErr(a.Path)
+			}
 			searchPath, err := jailRel(root, a.Path)
 			if err != nil {
 				return "", err
 			}
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "rg", "--no-heading", "--line-number", "--color=never", "--max-count=50", "--", a.Pattern, searchPath)
+			rgArgs := []string{"--no-heading", "--line-number", "--color=never", "--max-count=50"}
+			for _, glob := range secretGlobs(root) {
+				rgArgs = append(rgArgs, "--glob", glob)
+			}
+			rgArgs = append(rgArgs, "--", a.Pattern, searchPath)
+			cmd := exec.CommandContext(ctx, "rg", rgArgs...)
 			cmd.Dir = root // relative paths (and ".") resolve inside this agent's directory
 			out, err := cmd.CombinedOutput()
 			if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 1 {
@@ -539,7 +576,7 @@ func searchCode(root string) *Tool {
 
 // ---- git_diff (read-only) ----
 
-func gitDiff(root string) *Tool {
+func gitDiff(root string, g *Guard) *Tool {
 	return &Tool{
 		Name:        "git_diff",
 		Description: "Show the git diff in the working directory. Read-only.",
@@ -565,6 +602,9 @@ func gitDiff(root string) *Tool {
 				cmdArgs = append(cmdArgs, a.Ref)
 			}
 			if a.Path != "" {
+				if err := g.authorize(a.Path, false); err != nil {
+					return "", err
+				}
 				p, err := jailRel(root, a.Path)
 				if err != nil {
 					return "", err
@@ -678,7 +718,7 @@ func webSearch() *Tool {
 					fmt.Fprintf(&b, "   %s\n", c)
 				}
 			}
-			return strings.TrimRight(b.String(), "\n"), nil
+			return wrapUntrusted("web search results", strings.TrimRight(b.String(), "\n")), nil
 		},
 	}
 }
@@ -764,14 +804,14 @@ func fetchURL() *Tool {
 			if len(text) > maxChars {
 				text = strings.ToValidUTF8(text[:maxChars], "") + "\n... (truncated)"
 			}
-			return text, nil
+			return wrapUntrusted("web page "+parsed.String(), text), nil
 		},
 	}
 }
 
 // ---- write_file ----
 
-func writeFile(root string) *Tool {
+func writeFile(root string, g *Guard) *Tool {
 	return &Tool{
 		Name:        "write_file",
 		Description: "Create or overwrite a file. Creates parent directories as needed.",
@@ -792,6 +832,15 @@ func writeFile(root string) *Tool {
 			if err != nil {
 				return "", err
 			}
+			if isSecret(path) {
+				return "", secretErr(a.Path)
+			}
+			if isProtected(path) {
+				return "", protectedErr(a.Path)
+			}
+			if err := g.authorize(path, true); err != nil {
+				return "", err
+			}
 			if dir := filepath.Dir(path); dir != "" {
 				_ = os.MkdirAll(dir, 0o755)
 			}
@@ -805,7 +854,7 @@ func writeFile(root string) *Tool {
 
 // ---- edit_file (unique search/replace) ----
 
-func editFile(root string) *Tool {
+func editFile(root string, g *Guard) *Tool {
 	return &Tool{
 		Name:        "edit_file",
 		Description: "Replace a snippet in a file. Prefer apply_patch for multi-hunk or multi-file edits. Matching is unique by default and tolerates whitespace, indent, and read_file line-number prefixes. Set replace_all=true to replace every match.",
@@ -828,6 +877,15 @@ func editFile(root string) *Tool {
 			}
 			path, err := resolve(root, a.Path)
 			if err != nil {
+				return "", err
+			}
+			if isSecret(path) {
+				return "", secretErr(a.Path)
+			}
+			if isProtected(path) {
+				return "", protectedErr(a.Path)
+			}
+			if err := g.authorize(path, true); err != nil {
 				return "", err
 			}
 			data, err := os.ReadFile(path)
@@ -878,8 +936,8 @@ func SetCommandTimeout(d time.Duration) {
 func runCommand(root string, con *Console) *Tool {
 	return &Tool{
 		Name: "run_command",
-		Description: fmt.Sprintf("Run a shell command in the working directory (sh -c). Default timeout %s — override for a long build with the timeout argument (seconds, max %s); on timeout the whole process group is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
-			commandTimeout, commandTimeoutMax),
+		Description: fmt.Sprintf("Run a shell command in the working directory (%s). Default timeout %s — override for a long build with the timeout argument (seconds, max %s); on timeout the whole process tree is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
+			commandShellLabel(), commandTimeout, commandTimeoutMax),
 		Mutating: true,
 		// When interactive, the command's output streams live to the terminal, so
 		// the agent's "running …" spinner would fight it for the line — suppress
@@ -967,7 +1025,9 @@ func runCaptured(ctx context.Context, root, command string, timeout time.Duratio
 	cmd.Dir = root // run in this agent's directory (its worktree)
 	cmd.Env = commandEnv()
 	cmd.WaitDelay = commandWaitDelay
-	out, err := cmd.CombinedOutput()
+	// runShell is cmd.CombinedOutput() on Unix; on Windows it wraps the child in
+	// a job object so the timeout/Esc cancel kills the whole process tree (CC-3).
+	out, err := runShell(cmd)
 	code := 0
 	if cmd.ProcessState != nil {
 		code = cmd.ProcessState.ExitCode()
@@ -980,12 +1040,24 @@ func runCaptured(ctx context.Context, root, command string, timeout time.Duratio
 // an exit_code line, the trimmed output, and a timeout note when the deadline
 // fired. timeout is the deadline this run actually used (default or per-call).
 func commandResult(ctx context.Context, code int, out string, timeout time.Duration) string {
-	res := fmt.Sprintf("exit_code=%d\n%s", code, strings.TrimRight(out, "\n"))
+	timedOut := ctx.Err() == context.DeadlineExceeded
+	// A killed process reports an OS-dependent code (-1 on Unix from the signal,
+	// 1 on Windows), which the model can't reason about. Report a fixed 124 —
+	// the convention GNU `timeout` uses — and a timed_out flag it can key on
+	// (CC-20).
+	if timedOut {
+		code = 124
+	}
+	head := fmt.Sprintf("exit_code=%d", code)
+	if timedOut {
+		head += " timed_out=true"
+	}
+	res := fmt.Sprintf("%s\n%s", head, strings.TrimRight(out, "\n"))
 	switch ctx.Err() {
 	case context.DeadlineExceeded:
-		res += fmt.Sprintf("\n(command timed out after %s and its process group was killed; raise the timeout argument for long builds, and start servers in the background with output redirected to a file)", timeout)
+		res += fmt.Sprintf("\n(command timed out after %s and its process tree was killed; raise the timeout argument for long builds, and start servers in the background with output redirected to a file)", timeout)
 	case context.Canceled:
-		res += "\n(command interrupted by the user before it finished; its process group was killed)"
+		res += "\n(command interrupted by the user before it finished; its process tree was killed)"
 	}
 	return res
 }

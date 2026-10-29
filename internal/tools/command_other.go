@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package tools
 
@@ -7,12 +7,15 @@ import (
 	"os/exec"
 )
 
-// shellCmd builds the exec.Cmd that runs a command line through the platform
-// shell. On Windows (and any non-Unix target) that is `cmd /C`. There is no
-// process-group kill here: CommandContext's default cancel terminates the
-// process on timeout or Esc. POSIX shell syntax won't translate to cmd.exe, so
-// command behavior differs from the Unix build — this exists to keep the
-// Windows binary functional, not to match sh semantics.
+// shellCmd is the fallback for exotic non-Unix, non-Windows targets (plan9,
+// js/wasm). Windows has its own builder in command_windows.go. This keeps the
+// binary buildable; it is not expected to run real shells.
 func shellCmd(ctx context.Context, command string) *exec.Cmd {
 	return exec.CommandContext(ctx, "cmd", "/C", command)
 }
+
+func commandShellLabel() string { return "cmd /C" }
+
+// runShell starts cmd and returns its combined output. These targets get no
+// special process-tree handling; the plain CombinedOutput keeps them building.
+func runShell(cmd *exec.Cmd) ([]byte, error) { return cmd.CombinedOutput() }

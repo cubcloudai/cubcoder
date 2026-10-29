@@ -20,3 +20,12 @@ func shellCmd(ctx context.Context, command string) *exec.Cmd {
 	}
 	return cmd
 }
+
+// commandShellLabel names the shell in the run_command description. Unix always
+// uses /bin/sh.
+func commandShellLabel() string { return "sh -c" }
+
+// runShell starts cmd and returns its combined output. On Unix the process
+// group set up by shellCmd already gives the cancel hook a whole-tree kill, so
+// the standard CombinedOutput is all that's needed.
+func runShell(cmd *exec.Cmd) ([]byte, error) { return cmd.CombinedOutput() }

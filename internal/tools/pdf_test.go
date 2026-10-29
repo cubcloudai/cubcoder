@@ -54,7 +54,7 @@ func assertReportText(t *testing.T, text string) {
 // read_file must route PDFs through extraction (detected by magic bytes, not
 // extension) and keep its offset/limit paging behavior.
 func TestReadFilePDF(t *testing.T) {
-	tool := readFile("")
+	tool := readFile("", nil)
 	args, _ := json.Marshal(map[string]any{"path": "testdata/report.pdf"})
 	out, err := tool.Run(context.Background(), string(args))
 	if err != nil {

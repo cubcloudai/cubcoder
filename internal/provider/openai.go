@@ -47,6 +47,23 @@ func (o *OpenAI) Name() string { return "litellm:" + o.Model }
 
 func (o *OpenAI) ContextWindow() int { return o.ContextLimit }
 
+// statusError turns a non-2xx HTTP response into an error that never leaks the
+// API key. A 401 or 403 is an auth failure whose body commonly echoes the key's
+// ending characters and a hash (LiteLLM does this), so it returns a short
+// message and drops the body entirely (CC-21). For any other status it keeps
+// the body, which carries useful detail, but scrubs the key from it in case the
+// server reflected it. label names the caller (e.g. "model", "claude").
+func statusError(label string, status int, body []byte, key string) error {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return fmt.Errorf("%s returned %d: invalid or missing API key", label, status)
+	}
+	msg := strings.TrimSpace(string(body))
+	if len(key) >= 8 {
+		msg = strings.ReplaceAll(msg, key, "[REDACTED]")
+	}
+	return fmt.Errorf("%s returned %d: %s", label, status, msg)
+}
+
 // Ping checks the gateway is reachable and the configured model is registered,
 // via GET /models. It is lenient about the response shape (a reachable gateway
 // that answers in an unexpected format is not treated as a failure) — the goal
@@ -67,7 +84,7 @@ func (o *OpenAI) Ping(ctx context.Context) error {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("gateway %s returned %d for /models: %s", o.BaseURL, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return statusError("gateway "+o.BaseURL+" /models", resp.StatusCode, raw, o.APIKey)
 	}
 	var list struct {
 		Data []struct {
@@ -278,7 +295,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("model returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, statusError("model", resp.StatusCode, raw, o.APIKey)
 	}
 
 	var content, reasoning strings.Builder
