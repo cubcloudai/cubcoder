@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrNotRepo is returned when Take is asked to snapshot a directory that is
@@ -154,6 +156,60 @@ func Restore(dir, head, commit string) error {
 		}
 	}
 	return nil
+}
+
+// ListRefs returns every checkpoint ref in the repo, newest commit first.
+func ListRefs(dir string) []string {
+	top, err := Toplevel(dir)
+	if err != nil {
+		return nil
+	}
+	out, err := git(top, nil, "for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/cubcoder/cp")
+	if err != nil {
+		return nil
+	}
+	var refs []string
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			refs = append(refs, line)
+		}
+	}
+	return refs
+}
+
+// PruneRefs deletes checkpoint refs whose last commit is older than maxAge and
+// returns the refs removed. Housekeeping: errors are swallowed and the repo is
+// left as-is. A non-positive maxAge prunes nothing.
+func PruneRefs(dir string, maxAge time.Duration) []string {
+	if maxAge <= 0 {
+		return nil
+	}
+	top, err := Toplevel(dir)
+	if err != nil {
+		return nil
+	}
+	out, err := git(top, nil, "for-each-ref", "--format=%(refname) %(committerdate:unix)", "refs/cubcoder/cp")
+	if err != nil {
+		return nil
+	}
+	cutoff := time.Now().Add(-maxAge).Unix()
+	var removed []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		ts, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		if ts < cutoff {
+			if _, err := git(top, nil, "update-ref", "-d", fields[0]); err == nil {
+				removed = append(removed, fields[0])
+			}
+		}
+	}
+	return removed
 }
 
 // DeleteRef drops a checkpoint ref. Missing refs are ignored.

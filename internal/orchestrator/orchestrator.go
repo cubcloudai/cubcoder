@@ -161,6 +161,12 @@ type Coordinator struct {
 	// returning, so the callback may write to stdout without racing the caller.
 	OnProgress func([]Snapshot)
 
+	// CommitAuthor is the git author for worker commits, so AI-written commits
+	// are not attributed to the user (CC-10). A "%s" is replaced with the worker
+	// name. Empty uses DefaultCommitAuthor; the literal "user" keeps the user's
+	// own git identity. The committer stays the user either way.
+	CommitAuthor string
+
 	mu      sync.Mutex
 	workers map[string]*Worker
 	order   []string
@@ -235,6 +241,26 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 	return w, nil
 }
 
+// DefaultCommitAuthor marks worker commits as AI-written while keeping the user
+// as committer. The "%s" is the worker name.
+const DefaultCommitAuthor = "cubcoder (%s) <cubcoder@local>"
+
+// workerAuthor resolves the --author string for a worker's commit, or "" to
+// keep the user's own git identity.
+func (c *Coordinator) workerAuthor(name string) string {
+	tmpl := c.CommitAuthor
+	if tmpl == "" {
+		tmpl = DefaultCommitAuthor
+	}
+	if tmpl == "user" { // explicit opt-out
+		return ""
+	}
+	if strings.Contains(tmpl, "%s") {
+		return fmt.Sprintf(tmpl, name)
+	}
+	return tmpl
+}
+
 // commitWork captures the worker's changes on its branch so the lead can review
 // and merge them. A worker that wrote nothing commits nothing (ignored).
 func (c *Coordinator) commitWork(w *Worker) {
@@ -243,7 +269,11 @@ func (c *Coordinator) commitWork(w *Worker) {
 		return
 	}
 	msg := "cubcoder(" + w.Name + "): " + oneLine(truncate(w.Task, 60))
-	out, err := c.git(w.Worktree, "commit", "-m", msg)
+	args := []string{"commit", "-m", msg}
+	if author := c.workerAuthor(w.Name); author != "" {
+		args = []string{"commit", "--author", author, "-m", msg}
+	}
+	out, err := c.git(w.Worktree, args...)
 	if err != nil {
 		// Most commonly "nothing to commit"; record it without treating as fatal.
 		w.appendLog("\n[commit] " + strings.TrimSpace(out) + "\n")

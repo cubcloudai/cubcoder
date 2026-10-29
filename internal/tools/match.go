@@ -13,6 +13,14 @@ import (
 // number prefixes copied into search are stripped. Returns the new content
 // and how many replacements landed.
 func replaceSpan(content, search, replace string, all bool) (string, int, error) {
+	return replaceSpanLine(content, search, replace, all, 0)
+}
+
+// replaceSpanLine is replaceSpan with a line anchor: when the search matches
+// more than one place and line > 0, the match that starts on that 1-indexed
+// line is chosen, so the model can disambiguate without hunting for extra
+// context (CC-15). line == 0 means no anchor.
+func replaceSpanLine(content, search, replace string, all bool, line int) (string, int, error) {
 	crlf := strings.Contains(content, "\r\n")
 	if crlf {
 		content = strings.ReplaceAll(content, "\r\n", "\n")
@@ -37,8 +45,13 @@ func replaceSpan(content, search, replace string, all bool) (string, int, error)
 	if len(spans) == 0 {
 		return "", 0, fmt.Errorf("search text not found%s", hintNearby(content, search))
 	}
+	if !all && len(spans) > 1 && line > 0 {
+		if sp, ok := pickByLine(content, spans, line); ok {
+			spans = []span{sp}
+		}
+	}
 	if !all && len(spans) > 1 {
-		return "", 0, fmt.Errorf("search text matches %d places; add context to make it unique or set replace_all=true", len(spans))
+		return "", 0, fmt.Errorf("search text matches %d places; add context to make it unique, pass line=<n> to pick one, or set replace_all=true:\n%s", len(spans), locationList(content, spans))
 	}
 	out := content
 	for i := len(spans) - 1; i >= 0; i-- {
@@ -228,6 +241,55 @@ func stripReadFileLineNumbers(s string) string {
 		lines[i] = readFilePrefix.ReplaceAllString(ln, "")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// lineNumberAt returns the 1-indexed line that byte pos falls on.
+func lineNumberAt(content string, pos int) int {
+	if pos > len(content) {
+		pos = len(content)
+	}
+	return strings.Count(content[:pos], "\n") + 1
+}
+
+// lineTextAt returns the full text of the line byte pos falls on, no newline.
+func lineTextAt(content string, pos int) string {
+	if pos > len(content) {
+		pos = len(content)
+	}
+	start := strings.LastIndexByte(content[:pos], '\n') + 1 // 0 when none
+	rest := content[start:]
+	if i := strings.IndexByte(rest, '\n'); i >= 0 {
+		return rest[:i]
+	}
+	return rest
+}
+
+// pickByLine selects the span that starts on the given 1-indexed line.
+func pickByLine(content string, spans []span, line int) (span, bool) {
+	for _, sp := range spans {
+		if lineNumberAt(content, sp.start) == line {
+			return sp, true
+		}
+	}
+	return span{}, false
+}
+
+// locationList renders up to five match locations as "line N: <text>" so the
+// ambiguity error shows the model which matches it is choosing between.
+func locationList(content string, spans []span) string {
+	var b strings.Builder
+	for i, sp := range spans {
+		if i == 5 {
+			fmt.Fprintf(&b, "  … and %d more", len(spans)-5)
+			break
+		}
+		text := strings.TrimSpace(lineTextAt(content, sp.start))
+		if len(text) > 80 {
+			text = text[:80] + "…"
+		}
+		fmt.Fprintf(&b, "  line %d: %s\n", lineNumberAt(content, sp.start), text)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func hintNearby(content, search string) string {

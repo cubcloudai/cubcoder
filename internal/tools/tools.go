@@ -308,6 +308,9 @@ func resolve(root, path string) (string, error) {
 	if path == "" {
 		path = "."
 	}
+	// Rewrite Git Bash (/c/…) and WSL (/mnt/c/…) drive paths to native Windows
+	// form before anything else; a no-op on Unix (CC-8).
+	path = normalizeSlashPath(path)
 	if root == "" {
 		return path, nil
 	}
@@ -857,12 +860,13 @@ func writeFile(root string, g *Guard) *Tool {
 func editFile(root string, g *Guard) *Tool {
 	return &Tool{
 		Name:        "edit_file",
-		Description: "Replace a snippet in a file. Prefer apply_patch for multi-hunk or multi-file edits. Matching is unique by default and tolerates whitespace, indent, and read_file line-number prefixes. Set replace_all=true to replace every match.",
+		Description: "Replace a snippet in a file. Prefer apply_patch for multi-hunk or multi-file edits. Matching is unique by default and tolerates whitespace, indent, and read_file line-number prefixes. When the search text matches more than one place, add context to make it unique, pass line=<n> to pick the match starting on that line, or set replace_all=true to replace every match.",
 		Mutating:    true,
 		Parameters: obj(map[string]any{
 			"path":        str("file path, relative to the working directory (or absolute inside it)"),
 			"search":      str("text to find"),
 			"replace":     str("replacement text"),
+			"line":        intp("1-indexed line the intended match starts on; disambiguates when search matches several places (optional)"),
 			"replace_all": map[string]any{"type": "boolean", "description": "replace every match instead of requiring a unique one"},
 		}, "path", "search", "replace"),
 		Run: func(_ context.Context, args string) (string, error) {
@@ -870,10 +874,11 @@ func editFile(root string, g *Guard) *Tool {
 				Path       string `json:"path"`
 				Search     string `json:"search"`
 				Replace    string `json:"replace"`
+				Line       int    `json:"line"`
 				ReplaceAll bool   `json:"replace_all"`
 			}
 			if err := parse(args, &a); err != nil {
-				return "", err
+				return "", fmt.Errorf("%w; edit_file expects {\"path\": string, \"search\": string, \"replace\": string, \"line\"?: int, \"replace_all\"?: bool}", err)
 			}
 			path, err := resolve(root, a.Path)
 			if err != nil {
@@ -892,7 +897,7 @@ func editFile(root string, g *Guard) *Tool {
 			if err != nil {
 				return "", err
 			}
-			updated, n, err := replaceSpan(string(data), a.Search, a.Replace, a.ReplaceAll)
+			updated, n, err := replaceSpanLine(string(data), a.Search, a.Replace, a.ReplaceAll, a.Line)
 			if err != nil {
 				return "", fmt.Errorf("%s: %w", a.Path, err)
 			}

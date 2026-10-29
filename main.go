@@ -44,12 +44,15 @@ type spinner struct {
 }
 
 func (s *spinner) Start(label string) {
-	if !s.enabled {
-		return
-	}
 	s.Stop() // clear any previous
 	s.stop = make(chan struct{})
 	s.done = make(chan struct{})
+	if !s.enabled {
+		// No terminal to animate: emit a slow heartbeat to stderr so a script or
+		// log can tell a long model call from a hang (CC-14).
+		go s.heartbeat(label)
+		return
+	}
 	go func() {
 		// ASCII frames only: braille spinners render as identical tofu boxes on
 		// fonts without U+28xx coverage (e.g. DejaVu Sans Mono, Konsole's
@@ -94,6 +97,24 @@ func (s *spinner) Stop() {
 	s.stop = nil
 }
 
+// heartbeat is the non-interactive liveness signal. Every 30s it prints the
+// current label and elapsed time to stderr (separate from captured stdout), so
+// a piped or CI run can distinguish "waiting on the model" from "hung" (CC-14).
+func (s *spinner) heartbeat(label string) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	start := time.Now()
+	for {
+		select {
+		case <-s.stop:
+			close(s.done)
+			return
+		case <-t.C:
+			fmt.Fprintf(os.Stderr, "%s… %s (%s)%s\n", dim, label, time.Since(start).Round(time.Second), reset)
+		}
+	}
+}
+
 // version is set at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
@@ -130,6 +151,12 @@ func main() {
 			return
 		case "sessions":
 			if err := printSessions(""); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+				os.Exit(1)
+			}
+			return
+		case "clean":
+			if err := runClean(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 				os.Exit(1)
 			}
@@ -265,6 +292,13 @@ flags:
 			os.Exit(1)
 		}
 	}
+	// Startup housekeeping: drop checkpoint refs older than the retention window
+	// so refs/cubcoder/ can't accumulate across sessions (CC-9). Best-effort and
+	// silent; `cubcoder clean` does the fuller worktree/branch sweep.
+	if checkpoint.IsRepo(cwd) {
+		checkpoint.PruneRefs(cwd, 14*24*time.Hour)
+	}
+
 	// An agents.md in the working directory carries repo-specific instructions.
 	// It rides the system prompt so it survives /reset and compaction. Workers
 	// load it from their own worktree: a tracked agents.md is checked out there.
@@ -283,6 +317,7 @@ flags:
 		return w, nil
 	}
 	coord := orchestrator.New(cwd, makeWorker)
+	coord.CommitAuthor = cfg.WorkerCommitAuthor // CC-10: mark worker commits as AI-written
 	coord.OnProgress = (&liveStatus{enabled: isTerminal(os.Stdout)}).render
 
 	// The lead runs commands interactively when attached to a terminal, so a
@@ -1595,6 +1630,10 @@ func exitCode(err error) int {
 	var me *agent.MaxItersError
 	if errors.As(err, &me) {
 		return 3
+	}
+	var re *agent.RepeatError
+	if errors.As(err, &re) {
+		return 3 // same "agent gave up without finishing" family as max-iters
 	}
 	return 1
 }

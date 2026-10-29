@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -252,6 +254,13 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 	// it caps the retries.
 	stalledTrunc := 0
 
+	// Fix-loop and incomplete-plan tracking (CC-14). repeatSig/repeatN detect a
+	// run stuck repeating the same failing or mutating step; incompleteNudged
+	// ensures the "you stopped with open todos" nudge fires at most once a Run.
+	repeatSig := ""
+	repeatN := 0
+	incompleteNudged := false
+
 	for i := 0; i < a.MaxIters; i++ {
 		// Keep the conversation inside the model's window: when input grows past
 		// the threshold, summarize the oldest rounds and drop their raw text.
@@ -370,9 +379,19 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			// Stopping with open plan items is a common way a run ends partway
+			// through its own todo_write plan (CC-14). Nudge once to continue or
+			// to say what it is leaving; if it stops again, let it end.
+			if !incompleteNudged && len(openTodos(a.todos)) > 0 {
+				incompleteNudged = true
+				a.messages = append(a.messages, provider.Message{Role: "user", Content: incompleteNudge})
+				continue
+			}
 			return nil // final answer
 		}
 
+		var sigParts []string
+		anyErr, anyMut := false, false
 		for _, tc := range resp.ToolCalls {
 			// After a user interrupt (Esc) stop launching tools, but still
 			// answer every recorded call: a tool_call left without a result
@@ -391,21 +410,108 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 				Name:       tc.Name,
 				Images:     images,
 			})
+			sigParts = append(sigParts, tc.Name, tc.Args, result)
+			if strings.HasPrefix(result, "Error:") {
+				anyErr = true
+			}
+			if tl, ok := a.Tools.Get(tc.Name); ok && tl.Mutating {
+				anyMut = true
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
+		// Loop breaker: a run that repeats the same failing or mutating step with
+		// the same result is stuck (CC-14). Only errors and mutating calls count,
+		// so legitimate polling of a read tool is left alone. Nudge at the third
+		// identical round; stop at the fourth.
+		if anyErr || anyMut {
+			if sig := sigOf(sigParts); sig == repeatSig {
+				repeatN++
+				switch {
+				case repeatN >= loopStopAt:
+					return &RepeatError{N: repeatN}
+				case repeatN == loopNudgeAt:
+					a.messages = append(a.messages, provider.Message{Role: "user", Content: loopNudge})
+				}
+			} else {
+				repeatSig, repeatN = sig, 1
+			}
+		} else {
+			repeatSig, repeatN = "", 0
+		}
 	}
-	return &MaxItersError{N: a.MaxIters}
+	return &MaxItersError{N: a.MaxIters, Open: openTodoContents(a.todos)}
 }
 
 // MaxItersError is returned when a request hits the tool-iteration cap before
 // the model finishes. It is a distinct type so a one-shot run can exit with a
 // code that tells "ran out of iterations" apart from a real failure (CC-4).
-type MaxItersError struct{ N int }
+// Open lists the still-open todo_write items at the cap, so a run that stops on
+// -max-iters prints what is left (CC-14).
+type MaxItersError struct {
+	N    int
+	Open []string
+}
 
 func (e *MaxItersError) Error() string {
-	return fmt.Sprintf("stopped after %d tool iterations without finishing; changes made so far are kept — send another message to continue, or raise the cap with -max-iters / CUBCODER_MAX_ITERS", e.N)
+	msg := fmt.Sprintf("stopped after %d tool iterations without finishing; changes made so far are kept — send another message to continue, or raise the cap with -max-iters / CUBCODER_MAX_ITERS", e.N)
+	if len(e.Open) > 0 {
+		msg += "\nremaining plan items:\n  - " + strings.Join(e.Open, "\n  - ")
+	}
+	return msg
+}
+
+// RepeatError is returned when the loop breaker stops a run that kept repeating
+// the same failing or mutating step with no progress (CC-14).
+type RepeatError struct{ N int }
+
+func (e *RepeatError) Error() string {
+	return fmt.Sprintf("stopped after repeating the same step %d times with no progress; changes made so far are kept — try a different approach or send more guidance", e.N)
+}
+
+// loopNudgeAt is the identical-round count that triggers a change-approach
+// nudge; loopStopAt is the count that stops the run.
+const (
+	loopNudgeAt = 3
+	loopStopAt  = 4
+)
+
+const incompleteNudge = "You stopped, but your todo_write plan still has open items. Either keep going and finish them, or, if you are intentionally stopping, tell the user in one short line which items you are leaving and why."
+
+const loopNudge = "You have repeated the same tool call and gotten the same result several times; it is not working. Change approach: run a different command, re-read the relevant file, or step back and reconsider the task. Do not repeat that call again."
+
+// openTodos returns the plan items that are still pending or in progress.
+func openTodos(todos []Todo) []Todo {
+	var out []Todo
+	for _, t := range todos {
+		if t.Status == TodoPending || t.Status == TodoInProgress {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// openTodoContents returns the text of the still-open plan items.
+func openTodoContents(todos []Todo) []string {
+	open := openTodos(todos)
+	out := make([]string, 0, len(open))
+	for _, t := range open {
+		out = append(out, t.Content)
+	}
+	return out
+}
+
+// sigOf hashes a round's (tool, args, result) triples so two rounds that did
+// exactly the same thing compare equal.
+func sigOf(parts []string) string {
+	h := fnv.New64a()
+	for _, p := range parts {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return strconv.FormatUint(h.Sum64(), 16)
 }
 
 const truncationNudge = "Your previous response was cut off at the output token limit before the tool call finished, so the arguments were incomplete and nothing was run. Continue from where you left off: do not repeat that call verbatim and do not re-explain or restate text you already wrote. For large files, write them in smaller pieces (an initial write_file followed by edit_file appends), or split the work into smaller steps, then continue."

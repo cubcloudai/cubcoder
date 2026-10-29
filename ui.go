@@ -488,6 +488,7 @@ type turnUI struct {
 	afterTool bool
 	inReason  bool // last thing printed was streamed thinking
 	md        *mdRenderer
+	think     thinkFilter // strips stray <think> blocks from content (CC-17)
 }
 
 // renderer returns the markdown renderer, defaulting to a disabled (raw
@@ -503,6 +504,7 @@ func (t *turnUI) reset() {
 	t.tools = 0
 	t.afterTool = false
 	t.inReason = false
+	t.think = thinkFilter{}
 	t.renderer().reset()
 }
 
@@ -539,11 +541,12 @@ func (t *turnUI) onText(delta string) {
 		fmt.Print("\n")
 		t.afterTool = false
 	}
-	t.renderer().write(delta)
+	t.renderer().write(t.think.feed(delta))
 }
 
 func (t *turnUI) onToolCall(name, args string) {
-	t.renderer().flush() // finish any half-streamed answer line first
+	t.renderer().write(t.think.flush()) // emit any held content before the tool line
+	t.renderer().flush()                // finish any half-streamed answer line first
 	t.endReason("\n")
 	t.tools++
 	if !t.afterTool {
@@ -612,8 +615,9 @@ func formatCheckpoints(cps []session.Checkpoint) string {
 }
 
 func (t *turnUI) printFooter(elapsed time.Duration, before, after, window int) {
-	t.renderer().flush() // render any buffered final line before the footer
-	t.endReason("")      // a thinking-only turn leaves the block open; close it first
+	t.renderer().write(t.think.flush()) // emit any held content before closing out
+	t.renderer().flush()                // render any buffered final line before the footer
+	t.endReason("")                     // a thinking-only turn leaves the block open; close it first
 	fmt.Printf("\n%s%s%s\n", dim, turnFooter(t.tools, elapsed, before, after, window), reset)
 }
 

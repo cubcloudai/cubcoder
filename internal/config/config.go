@@ -32,6 +32,11 @@ type Config struct {
 
 	// SearchURL is the self-hosted SearXNG base the web_search tool queries.
 	SearchURL string
+
+	// WorkerCommitAuthor is the git author for worker commits (CC-10). A "%s" is
+	// replaced with the worker name. Empty uses the orchestrator default; the
+	// literal "user" keeps the user's own identity. Committer stays the user.
+	WorkerCommitAuthor string
 }
 
 const (
@@ -70,6 +75,9 @@ type FileConfig struct {
 	// ProtectedPaths are glob patterns the write tools refuse to modify (locked
 	// tests, generated files). A slashless pattern matches a basename anywhere.
 	ProtectedPaths []string `json:"protected_paths,omitempty"`
+
+	// WorkerCommitAuthor overrides the git author for worker commits (CC-10).
+	WorkerCommitAuthor string `json:"worker_commit_author,omitempty"`
 
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
@@ -226,7 +234,8 @@ func Load(baseURL, apiKey, model, anthropicKey, profile string, maxTokens, conte
 		AnthropicBaseURL: firstNonEmpty(os.Getenv("CUBCODER_ANTHROPIC_URL"), fc.AnthropicBaseURL, DefaultAnthropicBaseURL),
 		// Empty leaves the tools package on its built-in DefaultSearchURL; main
 		// injects this via tools.SetSearchURL, which ignores a blank value.
-		SearchURL: firstNonEmpty(os.Getenv("CUBCODER_SEARCH_URL"), fc.SearchURL),
+		SearchURL:          firstNonEmpty(os.Getenv("CUBCODER_SEARCH_URL"), fc.SearchURL),
+		WorkerCommitAuthor: firstNonEmpty(os.Getenv("CUBCODER_WORKER_AUTHOR"), fc.WorkerCommitAuthor),
 	}
 }
 
