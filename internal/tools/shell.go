@@ -2,6 +2,10 @@ package tools
 
 import "strings"
 
+// ShellLabel names the shell run_command uses, for the system-prompt
+// environment block (CC-16). Same value the tool description shows.
+func ShellLabel() string { return commandShellLabel() }
+
 // shellKind is how a command line is handed to the platform shell. It drives
 // both argv construction and the run_command description.
 type shellKind int

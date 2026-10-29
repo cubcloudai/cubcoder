@@ -367,11 +367,13 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 		stalledTrunc = 0
 
-		// Record the assistant turn (text + any tool calls).
+		// Record the assistant turn (text + any tool calls). Reasoning rides along
+		// so the provider can send it back within this request's tool loop (CC-25).
 		a.messages = append(a.messages, provider.Message{
 			Role:      "assistant",
 			Content:   resp.Content,
 			ToolCalls: resp.ToolCalls,
+			Reasoning: resp.Reasoning,
 		})
 		// End the streamed line only if we actually printed text.
 		if printed && a.OnText != nil {

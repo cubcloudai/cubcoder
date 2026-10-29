@@ -37,6 +37,16 @@ type Config struct {
 	// replaced with the worker name. Empty uses the orchestrator default; the
 	// literal "user" keeps the user's own identity. Committer stays the user.
 	WorkerCommitAuthor string
+
+	// PreserveThinking keeps the model's reasoning within a request's tool loop
+	// (CC-25). It grows the context, so it is off by default.
+	PreserveThinking bool
+
+	// Sampling overrides (CC-26). Nil leaves the per-mode model-card default.
+	Temperature     *float64
+	TopP            *float64
+	TopK            *int
+	PresencePenalty *float64
 }
 
 const (
@@ -78,6 +88,15 @@ type FileConfig struct {
 
 	// WorkerCommitAuthor overrides the git author for worker commits (CC-10).
 	WorkerCommitAuthor string `json:"worker_commit_author,omitempty"`
+
+	// PreserveThinking keeps reasoning within a request's tool loop (CC-25).
+	PreserveThinking bool `json:"preserve_thinking,omitempty"`
+
+	// Sampling overrides (CC-26); nil uses the per-mode model-card default.
+	Temperature     *float64 `json:"temperature,omitempty"`
+	TopP            *float64 `json:"top_p,omitempty"`
+	TopK            *int     `json:"top_k,omitempty"`
+	PresencePenalty *float64 `json:"presence_penalty,omitempty"`
 
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
@@ -179,12 +198,39 @@ func (fc *FileConfig) SetField(name, value string) error {
 		fc.AnthropicBaseURL = value
 	case "search_url":
 		fc.SearchURL = value
+	case "worker_commit_author":
+		fc.WorkerCommitAuthor = value
 	case "no_thinking":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
 			return fmt.Errorf("no_thinking must be a boolean (true/false): %w", err)
 		}
 		fc.NoThinking = b
+	case "preserve_thinking":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("preserve_thinking must be a boolean (true/false): %w", err)
+		}
+		fc.PreserveThinking = b
+	case "temperature", "top_p", "presence_penalty":
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return fmt.Errorf("%s must be a number: %w", name, err)
+		}
+		switch name {
+		case "temperature":
+			fc.Temperature = &f
+		case "top_p":
+			fc.TopP = &f
+		case "presence_penalty":
+			fc.PresencePenalty = &f
+		}
+	case "top_k":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("top_k must be an integer: %w", err)
+		}
+		fc.TopK = &n
 	case "max_tokens", "context_limit", "max_iters", "command_timeout":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -201,7 +247,7 @@ func (fc *FileConfig) SetField(name, value string) error {
 			fc.CommandTimeout = n
 		}
 	default:
-		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, no_thinking, max_tokens, context_limit, max_iters, command_timeout)", name)
+		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, worker_commit_author, no_thinking, preserve_thinking, temperature, top_p, top_k, presence_penalty, max_tokens, context_limit, max_iters, command_timeout)", name)
 	}
 	return nil
 }
@@ -236,7 +282,50 @@ func Load(baseURL, apiKey, model, anthropicKey, profile string, maxTokens, conte
 		// injects this via tools.SetSearchURL, which ignores a blank value.
 		SearchURL:          firstNonEmpty(os.Getenv("CUBCODER_SEARCH_URL"), fc.SearchURL),
 		WorkerCommitAuthor: firstNonEmpty(os.Getenv("CUBCODER_WORKER_AUTHOR"), fc.WorkerCommitAuthor),
+		PreserveThinking:   fc.PreserveThinking || envBool("CUBCODER_PRESERVE_THINKING"),
+		Temperature:        firstFloatPtr(envFloatPtr("CUBCODER_TEMPERATURE"), fc.Temperature),
+		TopP:               firstFloatPtr(envFloatPtr("CUBCODER_TOP_P"), fc.TopP),
+		TopK:               firstIntPtr(envIntPtr("CUBCODER_TOP_K"), fc.TopK),
+		PresencePenalty:    firstFloatPtr(envFloatPtr("CUBCODER_PRESENCE_PENALTY"), fc.PresencePenalty),
 	}
+}
+
+func envFloatPtr(name string) *float64 {
+	v := os.Getenv(name)
+	if v == "" {
+		return nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return nil
+	}
+	return &f
+}
+
+func envIntPtr(name string) *int {
+	v := os.Getenv(name)
+	if v == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+func firstFloatPtr(a, b *float64) *float64 {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+func firstIntPtr(a, b *int) *int {
+	if a != nil {
+		return a
+	}
+	return b
 }
 
 func firstNonEmpty(vals ...string) string {

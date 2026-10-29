@@ -26,6 +26,12 @@ type Message struct {
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`   // assistant-issued tool calls
 	ToolCallID string     `json:"tool_call_id,omitempty"` // set on a "tool" message: which call it answers
 	Name       string     `json:"name,omitempty"`         // set on a "tool" message: the tool name
+	// Reasoning is the model's chain-of-thought for an assistant turn. It is kept
+	// so the current request's tool loop can send it back, preserving the model's
+	// reasoning across its own tool calls instead of re-deriving it each step
+	// (CC-25). Only sent when the provider has PreserveThinking on, and only for
+	// the current request's turns.
+	Reasoning string `json:"reasoning,omitempty"`
 	// Images ride alongside the text on "user" and "tool" messages (an attached
 	// screenshot; a read_file of a PNG). Each backend maps them to its own
 	// image block form.

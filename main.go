@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -309,7 +310,7 @@ flags:
 			return nil, err
 		}
 		_, wBlock := agent.ProjectInstructions(worktree)
-		w := agent.NewWithSystem(wp, tools.NewIn(worktree), agent.SystemPrompt+wBlock)
+		w := agent.NewWithSystem(wp, tools.NewIn(worktree), agent.SystemPrompt+wBlock+envBlock(worktree))
 		if cfg.MaxIters > 0 {
 			w.MaxIters = cfg.MaxIters
 		}
@@ -348,7 +349,7 @@ flags:
 	for _, t := range orchestrator.Tools(coord) {
 		leadTools.Register(t)
 	}
-	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agent.GuardrailRules+agentsBlock)
+	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agent.GuardrailRules+agentsBlock+envBlock(cwd))
 	if cfg.MaxIters > 0 {
 		ag.MaxIters = cfg.MaxIters
 	}
@@ -1100,6 +1101,17 @@ func orDefault(v, def string) string {
 	return v
 }
 
+// envBlock describes the runtime environment for the system prompt: the date
+// and timezone, OS, the shell run_command uses, and the working directory, so
+// the model stops guessing the date (and stale years in web searches) and knows
+// where it is (CC-16).
+func envBlock(cwd string) string {
+	now := time.Now()
+	zone, _ := now.Zone()
+	return fmt.Sprintf("\n\nEnvironment:\n- Date: %s (%s), timezone %s\n- OS: %s\n- Shell for run_command: %s\n- Working directory: %s",
+		now.Format("2006-01-02"), now.Format("Monday"), zone, runtime.GOOS, tools.ShellLabel(), cwd)
+}
+
 // cubcoderSecretPaths lists the files and directories holding cubcoder's own
 // keys and transcripts, for tools.SetSecretPaths. It covers the config file and
 // the sessions directory (which $CUBCODER_CONFIG / $CUBCODER_SESSIONS may put
@@ -1264,6 +1276,13 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 		o.ContextLimit = cfg.ContextLimit
 	}
 	o.DisableThinking = cfg.NoThinking
+	o.PreserveThinking = cfg.PreserveThinking // CC-25
+	o.Sampling = provider.Sampling{           // CC-26
+		Temperature:     cfg.Temperature,
+		TopP:            cfg.TopP,
+		TopK:            cfg.TopK,
+		PresencePenalty: cfg.PresencePenalty,
+	}
 	return o, nil
 }
 

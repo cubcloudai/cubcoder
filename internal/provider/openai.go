@@ -24,6 +24,49 @@ type OpenAI struct {
 	// enable_thinking chat-template switch), so reasoning tokens are never
 	// generated. Faster and cheaper for simple turns; toggled via SetThinking.
 	DisableThinking bool
+	// PreserveThinking keeps the model's reasoning within the current request:
+	// reasoning_content is sent back on assistant messages and the template is
+	// asked (preserve_thinking) not to strip it, so the model does not lose its
+	// chain-of-thought after each tool call (CC-25). It grows the request, so it
+	// is opt-in via config.
+	PreserveThinking bool
+	// Sampling overrides the per-mode default sampling params (CC-26). Nil fields
+	// fall back to the model-card values for the active thinking mode.
+	Sampling Sampling
+}
+
+// Sampling holds optional overrides for the generation sampling params. A nil
+// field means "use the mode default".
+type Sampling struct {
+	Temperature     *float64
+	TopP            *float64
+	TopK            *int
+	PresencePenalty *float64
+}
+
+// resolveSampling returns the sampling params to send: the model-card defaults
+// for the active thinking mode (CC-26), with any configured override applied.
+func (o *OpenAI) resolveSampling() (temperature, topP float64, topK int, presencePenalty float64) {
+	if o.DisableThinking {
+		// Card: no-thinking.
+		temperature, topP, topK, presencePenalty = 0.7, 0.80, 20, 1.5
+	} else {
+		// Card: thinking, coding.
+		temperature, topP, topK, presencePenalty = 0.6, 0.95, 20, 0.0
+	}
+	if o.Sampling.Temperature != nil {
+		temperature = *o.Sampling.Temperature
+	}
+	if o.Sampling.TopP != nil {
+		topP = *o.Sampling.TopP
+	}
+	if o.Sampling.TopK != nil {
+		topK = *o.Sampling.TopK
+	}
+	if o.Sampling.PresencePenalty != nil {
+		presencePenalty = *o.Sampling.PresencePenalty
+	}
+	return
 }
 
 // SetThinking turns the model's thinking on or off (ThinkingToggler).
@@ -119,10 +162,13 @@ type oaiMessage struct {
 	Role string `json:"role"`
 	// Content is a plain string, or — for a message carrying images — a slice
 	// of oaiPart (the multimodal content form).
-	Content    any           `json:"content"`
-	ToolCalls  []oaiToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string        `json:"tool_call_id,omitempty"`
-	Name       string        `json:"name,omitempty"`
+	Content any `json:"content"`
+	// ReasoningContent carries a prior assistant turn's chain-of-thought back to
+	// the server (Qwen/vLLM's channel) when PreserveThinking is on (CC-25).
+	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	ToolCalls        []oaiToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string        `json:"tool_call_id,omitempty"`
+	Name             string        `json:"name,omitempty"`
 }
 
 // oaiPart is one element of multimodal message content.
@@ -168,6 +214,12 @@ type oaiRequest struct {
 	ToolChoice string       `json:"tool_choice,omitempty"`
 	MaxTokens  int          `json:"max_tokens,omitempty"`
 	Stream     bool         `json:"stream"`
+	// Sampling params (CC-26). top_k is non-standard OpenAI but passed through by
+	// vLLM/LiteLLM. Pointers so a deliberate 0 (e.g. presence_penalty) is sent.
+	Temperature     *float64 `json:"temperature,omitempty"`
+	TopP            *float64 `json:"top_p,omitempty"`
+	TopK            *int     `json:"top_k,omitempty"`
+	PresencePenalty *float64 `json:"presence_penalty,omitempty"`
 	// ChatTemplateKwargs passes model-template switches through vLLM/LiteLLM —
 	// notably {"enable_thinking": false} to suppress Qwen's reasoning. Omitted
 	// when empty so servers that don't understand it are unaffected.
@@ -216,8 +268,29 @@ type oaiStreamChunk struct {
 
 func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchema, onText StreamFunc) (*Response, error) {
 	req := oaiRequest{Model: o.Model, Stream: true, StreamOptions: &oaiStreamOptions{IncludeUsage: true}}
+	kw := map[string]any{}
 	if o.DisableThinking {
-		req.ChatTemplateKwargs = map[string]any{"enable_thinking": false}
+		kw["enable_thinking"] = false
+	} else if o.PreserveThinking {
+		// Ask the template to keep prior thinking so the reasoning we send back on
+		// assistant messages is used, not stripped (CC-25).
+		kw["preserve_thinking"] = true
+	}
+	if len(kw) > 0 {
+		req.ChatTemplateKwargs = kw
+	}
+	// Mode-appropriate sampling params (CC-26).
+	temp, topP, topK, presPen := o.resolveSampling()
+	req.Temperature, req.TopP, req.TopK, req.PresencePenalty = &temp, &topP, &topK, &presPen
+
+	// The current request is everything after the last user message; only its
+	// assistant turns carry reasoning back, so prior turns' thinking does not
+	// pile up in context (CC-25, "keep it within the current request").
+	lastUser := -1
+	for i, m := range messages {
+		if m.Role == "user" {
+			lastUser = i
+		}
 	}
 	// Tool messages must carry string content in the OpenAI format, so images
 	// produced by a tool (read_file on a PNG) are held back and delivered in one
@@ -236,7 +309,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		req.Messages = append(req.Messages, oaiMessage{Role: "user", Content: oaiContent(note, pending)})
 		pending = nil
 	}
-	for _, m := range messages {
+	for idx, m := range messages {
 		if m.Role != "tool" {
 			flush()
 		}
@@ -246,6 +319,10 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 			om.Content = oaiContent(m.Content, m.Images)
 		case "tool":
 			pending = append(pending, m.Images...)
+		case "assistant":
+			if o.PreserveThinking && m.Reasoning != "" && idx > lastUser {
+				om.ReasoningContent = m.Reasoning
+			}
 		}
 		for _, tc := range m.ToolCalls {
 			var c oaiToolCall
