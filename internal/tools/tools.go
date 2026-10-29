@@ -131,8 +131,9 @@ func quoteAll(ss []string) []string {
 
 // Registry holds the available tools.
 type Registry struct {
-	tools map[string]*Tool
-	order []string
+	tools   map[string]*Tool
+	order   []string
+	changes *Tracker // files the write tools have changed this registry's lifetime
 }
 
 // Console connects run_command to the user's terminal so commands that prompt
@@ -240,19 +241,30 @@ func NewGuarded(roots []string, con *Console) *Registry {
 }
 
 func newRegistry(root string, con *Console, g *Guard) *Registry {
-	r := &Registry{tools: map[string]*Tool{}}
+	r := &Registry{tools: map[string]*Tool{}, changes: newTracker()}
 	r.register(readFile(root, g))
 	r.register(listDir(root, g))
 	r.register(searchCode(root, g))
 	r.register(gitDiff(root, g))
 	r.register(webSearch())
 	r.register(fetchURL())
-	r.register(writeFile(root, g))
-	r.register(applyPatch(root, g))
-	r.register(editFile(root, g))
+	r.register(writeFile(root, g, r.changes))
+	r.register(applyPatch(root, g, r.changes))
+	r.register(editFile(root, g, r.changes))
 	r.register(runCommand(root, con))
 	return r
 }
+
+// Changes returns the files this registry's write tools have changed. The lead
+// uses it to flag edited tests after a turn (CC-13); workers report their own.
+func (r *Registry) Changes() []FileChange { return r.changes.Changes() }
+
+// Tracker exposes the change tracker so a host can subscribe to file-change
+// events (OnChange) — the seam F1 lifecycle hooks attach to.
+func (r *Registry) Tracker() *Tracker { return r.changes }
+
+// ResetChanges clears the recorded changes, e.g. at the start of a user turn.
+func (r *Registry) ResetChanges() { r.changes.Reset() }
 
 func (r *Registry) register(t *Tool) {
 	if _, exists := r.tools[t.Name]; !exists {
@@ -814,7 +826,7 @@ func fetchURL() *Tool {
 
 // ---- write_file ----
 
-func writeFile(root string, g *Guard) *Tool {
+func writeFile(root string, g *Guard, tr *Tracker) *Tool {
 	return &Tool{
 		Name:        "write_file",
 		Description: "Create or overwrite a file. Creates parent directories as needed.",
@@ -850,6 +862,7 @@ func writeFile(root string, g *Guard) *Tool {
 			if err := os.WriteFile(path, []byte(a.Content), 0o644); err != nil {
 				return "", err
 			}
+			tr.record("write", a.Path, path)
 			return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), a.Path), nil
 		},
 	}
@@ -857,7 +870,7 @@ func writeFile(root string, g *Guard) *Tool {
 
 // ---- edit_file (unique search/replace) ----
 
-func editFile(root string, g *Guard) *Tool {
+func editFile(root string, g *Guard, tr *Tracker) *Tool {
 	return &Tool{
 		Name:        "edit_file",
 		Description: "Replace a snippet in a file. Prefer apply_patch for multi-hunk or multi-file edits. Matching is unique by default and tolerates whitespace, indent, and read_file line-number prefixes. When the search text matches more than one place, add context to make it unique, pass line=<n> to pick the match starting on that line, or set replace_all=true to replace every match.",
@@ -904,6 +917,7 @@ func editFile(root string, g *Guard) *Tool {
 			if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 				return "", err
 			}
+			tr.record("edit", a.Path, path)
 			if n == 1 {
 				return fmt.Sprintf("edited %s", a.Path), nil
 			}

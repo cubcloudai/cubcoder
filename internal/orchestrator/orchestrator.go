@@ -233,12 +233,37 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 
 	go func() {
 		runErr := ag.Run(ctx, task)
+		logWorkerChanges(w, ag.Tools.Changes())
 		if runErr == nil {
 			c.commitWork(w)
 		}
 		w.finish(runErr)
 	}()
 	return w, nil
+}
+
+// logWorkerChanges records in the worker's log which files it changed, flagging
+// any test files, so the lead and user can see what it touched when they read
+// the worker log (CC-13).
+func logWorkerChanges(w *Worker, changes []tools.FileChange) {
+	if len(changes) == 0 {
+		return
+	}
+	names := make([]string, 0, len(changes))
+	tests := 0
+	for _, c := range changes {
+		n := c.Path
+		if c.IsTest() {
+			n += " (test)"
+			tests++
+		}
+		names = append(names, n)
+	}
+	line := fmt.Sprintf("\n[changed] %d file(s): %s", len(changes), strings.Join(names, ", "))
+	if tests > 0 {
+		line += fmt.Sprintf("  — %d test file(s) changed, verify intended", tests)
+	}
+	w.appendLog(line + "\n")
 }
 
 // DefaultCommitAuthor marks worker commits as AI-written while keeping the user

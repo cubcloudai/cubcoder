@@ -17,7 +17,7 @@ type Change struct {
 	dest string // resolved write path (jailed)
 }
 
-func applyPatch(root string, g *Guard) *Tool {
+func applyPatch(root string, g *Guard, tr *Tracker) *Tool {
 	return &Tool{
 		Name: "apply_patch",
 		Description: `Apply a patch to one or more files. Prefer this over edit_file for existing files: matching is whitespace- and indent-tolerant, and one call can change several files. Format:
@@ -71,6 +71,11 @@ A standard unified diff (--- a/ +++ b/) is also accepted. Do not include read_fi
 				if err := commitChange(c); err != nil {
 					return "", err
 				}
+				dest := c.dest
+				if dest == "" {
+					dest = c.Path
+				}
+				tr.record("patch-"+c.Op, c.Path, dest)
 			}
 			return summarizeChanges(changes), nil
 		},

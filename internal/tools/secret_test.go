@@ -63,7 +63,7 @@ func TestSecretPathDeniesTools(t *testing.T) {
 	}
 
 	// write_file refuses to modify anything inside it, and the file is untouched.
-	if _, err := writeFile(dir, nil).Run(ctx, writeArgs(t, ".cubcoder/config.json", "tampered")); err == nil || !strings.Contains(err.Error(), "off-limits") {
+	if _, err := writeFile(dir, nil, nil).Run(ctx, writeArgs(t, ".cubcoder/config.json", "tampered")); err == nil || !strings.Contains(err.Error(), "off-limits") {
 		t.Fatalf("write_file should refuse the config, got: %v", err)
 	}
 	if b, _ := os.ReadFile(cfgPath); !strings.Contains(string(b), "sk-must-not-leak-000") {

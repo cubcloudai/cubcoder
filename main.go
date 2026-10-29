@@ -1616,6 +1616,7 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	if ui != nil {
 		ui.reset()
 	}
+	ag.Tools.ResetChanges() // track only this turn's file changes (CC-13)
 	before, window := ag.ContextUsage()
 	start := time.Now()
 	err := fn(ctx)
@@ -1631,8 +1632,29 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 		after, _ := ag.ContextUsage()
 		ui.printFooter(elapsed, before, after, window)
 	}
+	reportEditedTests(ag.Tools.Changes())
 	notifyTurnDone(elapsed)
 	return err
+}
+
+// reportEditedTests surfaces any test files changed this turn, so a locked test
+// quietly edited to make a check pass can't hide in a long run (CC-13). The
+// guardrail rules forbid it; this makes it visible even if the model does it
+// anyway or forgets to mention it.
+func reportEditedTests(changes []tools.FileChange) {
+	var tests []string
+	for _, c := range changes {
+		if c.IsTest() {
+			tests = append(tests, c.Path)
+		}
+	}
+	if len(tests) == 0 {
+		return
+	}
+	fmt.Printf("%s⚠ test files changed this turn — confirm these were intended, not edited to pass:%s\n", yellow, reset)
+	for _, t := range tests {
+		fmt.Printf("%s    %s%s\n", yellow, t, reset)
+	}
 }
 
 // exitCode maps a one-shot turn's error to a process exit code so scripts and
