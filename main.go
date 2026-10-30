@@ -32,6 +32,7 @@ import (
 	"cubcoder/internal/provider"
 	"cubcoder/internal/session"
 	"cubcoder/internal/tools"
+	"cubcoder/internal/usage"
 )
 
 // spinner is an in-place progress indicator. Start/Stop are called from a
@@ -191,6 +192,7 @@ func main() {
 		resumeID    = flag.String("resume", "", "resume a saved session by id (or unique prefix; see `cubcoder sessions`)")
 		noSave      = flag.Bool("no-save", false, "don't save this session to ~/.cubcoder/sessions (env CUBCODER_NO_SAVE=1)")
 		eventsFlag  = flag.String("events", "", "stream lifecycle events as NDJSON: \"json\" (to stderr) or a file path (F1)")
+		outputFlag  = flag.String("output", "", "one-shot output format: \"json\" prints a single result object to stdout (F5)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	var attachPaths stringList
@@ -220,6 +222,10 @@ flags:
 		fmt.Println("cubcoder", version)
 		return
 	}
+
+	// -output json (one-shot) prints one result object to stdout; set this early
+	// so startup banners stay off stdout (F5).
+	outputJSON = len(flag.Args()) > 0 && *outputFlag == "json"
 
 	// When no -profile is given, restore the one last used in the REPL so the
 	// session reopens on the backend the user last chose. An explicit -profile
@@ -488,16 +494,20 @@ flags:
 	// once at startup (it carries the name and version). Off a tty, in one-shot
 	// mode, or on a bare console that can't render the art, keep a single plain
 	// line so piped/redirected output and limited terminals stay clean.
-	if len(flag.Args()) == 0 && isTerminal(os.Stdout) && banner.Supported() {
+	if outputJSON {
+		// JSON output mode: keep stdout clean for the single result object.
+	} else if len(flag.Args()) == 0 && isTerminal(os.Stdout) && banner.Supported() {
 		fmt.Println(banner.Splash("cubcoder", version))
 		fmt.Printf("%s%s (%s)%s\n", dim, p.Name(), cfg.BaseURL, reset)
 	} else {
 		fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
 	}
-	if agentsName != "" {
+	if agentsName != "" && !outputJSON {
 		fmt.Printf("%sproject instructions loaded from %s%s\n", dim, agentsName, reset)
 	}
-	preflight(p)
+	if !outputJSON {
+		preflight(p)
+	}
 
 	// Session persistence: every completed turn is written to
 	// ~/.cubcoder/sessions/<id>.json so the conversation survives exit and can
@@ -561,6 +571,21 @@ flags:
 	oneShot := len(flag.Args()) > 0
 	notifier = notify.New(cfg.Notify, os.Stdout, !oneShot, isTerminal(os.Stdout))
 
+	// Usage logging (F5): one line per model request, even under -no-save. Also
+	// sum totals for a -output json run.
+	usagePath, usageErr := usage.DefaultPath()
+	ag.OnUsage = func(u provider.Usage) {
+		usageIn += u.InputTokens
+		usageOut += u.OutputTokens
+		usageCached += u.CachedTokens
+		if usageErr == nil {
+			_ = usage.Append(usagePath, usage.Record{
+				Session: sess.ID, Model: cfg.Model,
+				Input: u.InputTokens, Output: u.OutputTokens, Cached: u.CachedTokens,
+			})
+		}
+	}
+
 	// Worker lifecycle: fire F1 events (nil-safe) and an F3 alert on failure.
 	// Set unconditionally so a worker failure notifies even without hooks.
 	coord.OnWorkerStart = func(name string) { events.Emit(hooks.WorkerStart, name, nil) }
@@ -600,12 +625,26 @@ flags:
 			con.AskChoice = nil // one-shot: ask_user pauses the run instead of prompting (F4)
 		}
 		prompt := strings.Join(args, " ")
+		var jr *jsonRun
+		if outputJSON {
+			// Collect for the JSON result and keep stdout clean (F5).
+			jr = &jsonRun{}
+			ag.OnReason = func(string) {}
+			ag.OnText = func(string) {}
+			ag.OnToolCall = jr.onToolCall
+			ag.OnToolResult = jr.onToolResult
+			ui = nil
+		}
 		snapshotTurn(sess, cwd, prompt, ag)
 		err := run(ag, stdin, ui, prompt)
 		persist()
-		reportExit(coord)
+		if !outputJSON {
+			reportExit(coord)
+		}
 		endSession() // F1: session_end + drain hooks
-		if qe := asQuestion(err); qe != nil {
+		if outputJSON {
+			printJSONResult(jr, ag, coord, sess, err)
+		} else if qe := asQuestion(err); qe != nil {
 			fmt.Printf("%sto answer: cubcoder -resume %s \"<your choice>\"%s\n", dim, sess.ID, reset)
 		}
 		if code := exitCode(err); code != 0 {
@@ -1683,6 +1722,13 @@ var events *hooks.Dispatcher
 // notifier delivers built-in desktop notifications (F3). Methods are nil-safe.
 var notifier *notify.Notifier
 
+// outputJSON suppresses normal stdout output so a one-shot -output json run can
+// print a single result object (F5).
+var outputJSON bool
+
+// Per-run token totals, summed from OnUsage, for the -output json result (F5).
+var usageIn, usageOut, usageCached int
+
 func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
 	return runTurn(ag, in, ui, func(ctx context.Context) error {
 		return ag.Run(ctx, input)
@@ -1720,7 +1766,7 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	before, window := ag.ContextUsage()
 	start := time.Now()
 	err := fn(ctx)
-	if err != nil {
+	if err != nil && !outputJSON {
 		switch {
 		case errors.Is(err, context.Canceled):
 			fmt.Println(dim + "(interrupted — conversation kept; send a new message to continue)" + reset)
@@ -1739,7 +1785,9 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	if ui != nil {
 		ui.printFooter(elapsed, before, after, window)
 	}
-	reportEditedTests(ag.Tools.Changes())
+	if !outputJSON {
+		reportEditedTests(ag.Tools.Changes())
+	}
 	emitTurnEnd(ui, err, after) // F1
 	notifyTurnEnd(ui, err, elapsed)
 	return err

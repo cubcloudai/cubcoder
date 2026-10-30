@@ -258,8 +258,11 @@ type oaiStreamChunk struct {
 	// Usage arrives on a final chunk with empty choices when
 	// stream_options.include_usage was requested.
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -403,7 +406,7 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 			return nil, fmt.Errorf("model error: %s", chunk.Error.Message)
 		}
 		if chunk.Usage != nil {
-			usage = Usage{InputTokens: chunk.Usage.PromptTokens, OutputTokens: chunk.Usage.CompletionTokens}
+			usage = Usage{InputTokens: chunk.Usage.PromptTokens, OutputTokens: chunk.Usage.CompletionTokens, CachedTokens: chunk.Usage.PromptTokensDetails.CachedTokens}
 		}
 		if len(chunk.Choices) == 0 {
 			continue

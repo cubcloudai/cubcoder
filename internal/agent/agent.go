@@ -62,6 +62,9 @@ type Agent struct {
 	OnReason     func(delta string) // streamed model thinking (rendered dimmed)
 	OnToolCall   func(name, args string)
 	OnToolResult func(name, result string)
+	// OnUsage, if set, is called once per model request with that request's token
+	// usage, for usage logging (F5).
+	OnUsage func(provider.Usage)
 	// Spinner shows progress while waiting on the model or a running tool.
 	Spinner Spinner
 
@@ -323,6 +326,9 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			// response and tool results appended below are estimated on top.
 			a.usageTokens = resp.Usage.InputTokens
 			a.usageCovers = sent
+		}
+		if a.OnUsage != nil && (resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0) {
+			a.OnUsage(resp.Usage) // one record per model request (F5)
 		}
 
 		// A turn cut off at the output token limit has incomplete tool-call

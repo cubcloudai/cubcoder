@@ -90,6 +90,7 @@ type Response struct {
 type Usage struct {
 	InputTokens  int
 	OutputTokens int
+	CachedTokens int // prompt tokens served from cache, when the backend reports it
 }
 
 // StreamFunc receives assistant output as it streams. May be nil. reasoning is
