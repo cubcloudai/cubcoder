@@ -133,7 +133,8 @@ func quoteAll(ss []string) []string {
 type Registry struct {
 	tools   map[string]*Tool
 	order   []string
-	changes *Tracker // files the write tools have changed this registry's lifetime
+	changes *Tracker    // files the write tools have changed this registry's lifetime
+	jobs    *JobManager // background commands (F6)
 }
 
 // Console connects run_command to the user's terminal so commands that prompt
@@ -247,7 +248,7 @@ func NewGuarded(roots []string, con *Console) *Registry {
 }
 
 func newRegistry(root string, con *Console, g *Guard) *Registry {
-	r := &Registry{tools: map[string]*Tool{}, changes: newTracker()}
+	r := &Registry{tools: map[string]*Tool{}, changes: newTracker(), jobs: newJobManager(root)}
 	r.register(readFile(root, g))
 	r.register(listDir(root, g))
 	r.register(searchCode(root, g))
@@ -257,7 +258,7 @@ func newRegistry(root string, con *Console, g *Guard) *Registry {
 	r.register(writeFile(root, g, r.changes))
 	r.register(applyPatch(root, g, r.changes))
 	r.register(editFile(root, g, r.changes))
-	r.register(runCommand(root, con))
+	r.register(runCommand(root, con, r.jobs))
 	r.register(askUser(con))
 	return r
 }
@@ -269,6 +270,10 @@ func (r *Registry) Changes() []FileChange { return r.changes.Changes() }
 // Tracker exposes the change tracker so a host can subscribe to file-change
 // events (OnChange) — the seam F1 lifecycle hooks attach to.
 func (r *Registry) Tracker() *Tracker { return r.changes }
+
+// Jobs exposes the background-command manager (F6): the host drains exit notes
+// before each model call and kills surviving jobs on exit.
+func (r *Registry) Jobs() *JobManager { return r.jobs }
 
 // ResetChanges clears the recorded changes, e.g. at the start of a user turn.
 func (r *Registry) ResetChanges() { r.changes.Reset() }
@@ -959,10 +964,10 @@ func SetCommandTimeout(d time.Duration) {
 	}
 }
 
-func runCommand(root string, con *Console) *Tool {
+func runCommand(root string, con *Console, jobs *JobManager) *Tool {
 	return &Tool{
 		Name: "run_command",
-		Description: fmt.Sprintf("Run a shell command in the working directory (%s). Default timeout %s — override for a long build with the timeout argument (seconds, max %s); on timeout the whole process tree is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. Never start a server or other long-running process in the foreground — run it in the background with output to a file (e.g. `nohup npm run dev >/tmp/dev.log 2>&1 &`), then poll it with curl or read the log.",
+		Description: fmt.Sprintf("Run a shell command in the working directory (%s). Default timeout %s — override for a long build with the timeout argument (seconds, max %s); on timeout the whole process tree is killed. Commands that prompt for input (sudo, ssh) can be answered from the terminal in an interactive session. For a long build/test or a server, set background:true: it returns immediately with a job id and log path, you keep working, and a note reports the exit (with the last log lines) before your next step — no polling. Background jobs are killed when cubcoder exits.",
 			commandShellLabel(), commandTimeout, commandTimeoutMax),
 		Mutating: true,
 		// When interactive, the command's output streams live to the terminal, so
@@ -971,16 +976,25 @@ func runCommand(root string, con *Console) *Tool {
 		// quiet (see liveWriter), so long silent commands still signal liveness.
 		Quiet: con != nil,
 		Parameters: obj(map[string]any{
-			"command": str("shell command line"),
-			"timeout": intp("timeout in seconds for this command (optional; for long builds/tests)"),
+			"command":    str("shell command line"),
+			"timeout":    intp("timeout in seconds for this command (optional; for long builds/tests)"),
+			"background": map[string]any{"type": "boolean", "description": "run detached, returning at once; its exit is reported before your next step (for long builds/tests and servers)"},
 		}, "command"),
 		Run: func(ctx context.Context, args string) (string, error) {
 			var a struct {
-				Command string `json:"command"`
-				Timeout int    `json:"timeout"`
+				Command    string `json:"command"`
+				Timeout    int    `json:"timeout"`
+				Background bool   `json:"background"`
 			}
 			if err := parse(args, &a); err != nil {
 				return "", err
+			}
+			if a.Background {
+				j, err := jobs.Start(a.Command)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("job %d started in the background, log: %s. Keep working; its exit will be reported before your next step.", j.ID, j.LogPath), nil
 			}
 			timeout := commandTimeout
 			if a.Timeout > 0 {

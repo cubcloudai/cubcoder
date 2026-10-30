@@ -368,6 +368,11 @@ flags:
 	if cfg.MaxIters > 0 {
 		ag.MaxIters = cfg.MaxIters
 	}
+	// Background jobs (F6): deliver exit notes before each request, remind at turn
+	// end about running ones, and kill survivors on exit (via endSession).
+	leadJobs = leadTools.Jobs()
+	ag.PendingNotes = leadJobs.Drain
+	ag.RunningJobsNote = leadJobs.RunningNote
 	ag.Spinner = &spinner{
 		enabled: isTerminal(os.Stdout),
 		workers: coord.List,
@@ -1729,6 +1734,9 @@ var outputJSON bool
 // Per-run token totals, summed from OnUsage, for the -output json result (F5).
 var usageIn, usageOut, usageCached int
 
+// leadJobs is the lead agent's background-job manager (F6); killed on exit.
+var leadJobs *tools.JobManager
+
 func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
 	return runTurn(ag, in, ui, func(ctx context.Context) error {
 		return ag.Run(ctx, input)
@@ -1841,11 +1849,12 @@ func emitTurnEnd(ui *turnUI, err error, tokens int) {
 	events.Emit(hooks.TurnEnd, "", map[string]any{"status": status, "tools": toolsN, "tokens": tokens})
 }
 
-// endSession fires session_end and drains background hooks. Safe when no
-// dispatcher is active (events is nil).
+// endSession fires session_end, drains background hooks, and kills any surviving
+// background jobs (F6). Safe when nothing is active.
 func endSession() {
 	events.Emit(hooks.SessionEnd, "", nil)
 	events.Close()
+	leadJobs.KillAll()
 }
 
 // reportEditedTests surfaces any test files changed this turn, so a locked test

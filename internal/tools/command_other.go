@@ -19,3 +19,13 @@ func commandShellLabel() string { return "cmd /C" }
 // runShell starts cmd and returns its combined output. These targets get no
 // special process-tree handling; the plain CombinedOutput keeps them building.
 func runShell(cmd *exec.Cmd) ([]byte, error) { return cmd.CombinedOutput() }
+
+// startJob starts a background command without waiting (F6). These targets get
+// only a single-process kill.
+func startJob(cmd *exec.Cmd) (func(), error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p := cmd.Process
+	return func() { _ = p.Kill() }, nil
+}

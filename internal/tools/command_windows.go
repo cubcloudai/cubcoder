@@ -120,6 +120,41 @@ func runShell(cmd *exec.Cmd) ([]byte, error) {
 	return buf.Bytes(), cmd.Wait()
 }
 
+// startJob starts a background command (F6) without waiting, under a job object
+// (so its whole tree can be killed later), and returns a function that
+// terminates that job. The child is started suspended, assigned, then resumed,
+// mirroring runShell, so nothing escapes the job before assignment.
+func startJob(cmd *exec.Cmd) (func(), error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		if e := cmd.Start(); e != nil {
+			return nil, e
+		}
+		p := cmd.Process
+		return func() { _ = p.Kill() }, nil
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	if err := cmd.Start(); err != nil {
+		windows.CloseHandle(job)
+		return nil, err
+	}
+	pid := uint32(cmd.Process.Pid)
+	if h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_SUSPEND_RESUME, false, pid); err == nil {
+		_ = windows.AssignProcessToJobObject(job, h)
+		ntResumeProcess.Call(uintptr(h))
+		windows.CloseHandle(h)
+	} else if !resumeByPID(pid) {
+		_ = cmd.Process.Kill()
+	}
+	return func() {
+		windows.TerminateJobObject(job, 1)
+		windows.CloseHandle(job)
+	}, nil
+}
+
 // resumeByPID resumes a process by opening a fresh suspend/resume handle. It
 // reports whether the resume call was issued.
 func resumeByPID(pid uint32) bool {

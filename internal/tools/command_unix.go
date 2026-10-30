@@ -48,3 +48,14 @@ func commandShellLabel() string {
 // group set up by shellCmd already gives the cancel hook a whole-tree kill, so
 // the standard CombinedOutput is all that's needed.
 func runShell(cmd *exec.Cmd) ([]byte, error) { return cmd.CombinedOutput() }
+
+// startJob starts a background command (F6) without waiting and returns a
+// function that kills its whole process group. shellCmd already set Setpgid, so
+// the group id equals the pid.
+func startJob(cmd *exec.Cmd) (func(), error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	return func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }, nil
+}

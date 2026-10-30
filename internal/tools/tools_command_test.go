@@ -69,7 +69,7 @@ func runWith(t *testing.T, timeout, waitDelay time.Duration, command string) (st
 	commandTimeout, commandWaitDelay = timeout, waitDelay
 	t.Cleanup(func() { commandTimeout, commandWaitDelay = savedT, savedW })
 
-	tool := runCommand("", nil)
+	tool := runCommand("", nil, newJobManager(""))
 	start := time.Now()
 	out, err := tool.Run(context.Background(), fmt.Sprintf(`{"command": %q}`, command))
 	if err != nil {
@@ -101,7 +101,7 @@ func TestRunCommandPerCallTimeout(t *testing.T) {
 	commandTimeout, commandWaitDelay = 30*time.Second, 300*time.Millisecond
 	t.Cleanup(func() { commandTimeout, commandWaitDelay = savedT, savedW })
 
-	tool := runCommand("", nil)
+	tool := runCommand("", nil, newJobManager(""))
 	start := time.Now()
 	out, err := tool.Run(context.Background(), `{"command": "sleep 30 && echo unreachable", "timeout": 1}`)
 	took := time.Since(start)
@@ -132,7 +132,7 @@ func TestRunCommandCancelKillsRunningCommand(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		cancel()
 	}()
-	tool := runCommand("", nil)
+	tool := runCommand("", nil, newJobManager(""))
 	start := time.Now()
 	out, err := tool.Run(ctx, `{"command": "echo started && sleep 30 && echo unreachable"}`)
 	took := time.Since(start)

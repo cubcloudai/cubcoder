@@ -65,6 +65,11 @@ type Agent struct {
 	// OnUsage, if set, is called once per model request with that request's token
 	// usage, for usage logging (F5).
 	OnUsage func(provider.Usage)
+	// PendingNotes, if set, returns background-job exit notes to deliver to the
+	// model before the next request; RunningJobsNote describes still-running jobs
+	// for an end-of-turn reminder (F6).
+	PendingNotes    func() []string
+	RunningJobsNote func() string
 	// Spinner shows progress while waiting on the model or a running tool.
 	Spinner Spinner
 
@@ -272,8 +277,17 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 	repeatSig := ""
 	repeatN := 0
 	incompleteNudged := false
+	bgNudged := false // background-jobs-still-running reminder fired this Run
 
 	for i := 0; i < a.MaxIters; i++ {
+		// Deliver any background-job exit notes before the next request, so the
+		// model learns a job finished without polling for it (F6).
+		if a.PendingNotes != nil {
+			for _, note := range a.PendingNotes() {
+				a.messages = append(a.messages, provider.Message{Role: "user", Content: "[background] " + note})
+			}
+		}
+
 		// Keep the conversation inside the model's window: when input grows past
 		// the threshold, summarize the oldest rounds and drop their raw text.
 		a.maybeCompact(ctx, schemas)
@@ -403,6 +417,15 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 				incompleteNudged = true
 				a.messages = append(a.messages, provider.Message{Role: "user", Content: incompleteNudge})
 				continue
+			}
+			// Don't end a turn silently with background jobs still running: remind
+			// the model once to wait for them or say it's leaving them (F6).
+			if !bgNudged && a.RunningJobsNote != nil {
+				if running := a.RunningJobsNote(); running != "" {
+					bgNudged = true
+					a.messages = append(a.messages, provider.Message{Role: "user", Content: "Background jobs are still running: " + running + ". Wait for them (keep going and their exit will be reported) if the task needs their result, or tell the user in one line which you are leaving and why."})
+					continue
+				}
 			}
 			return nil // final answer
 		}
