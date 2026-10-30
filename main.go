@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -195,6 +196,10 @@ func main() {
 		eventsFlag  = flag.String("events", "", "stream lifecycle events as NDJSON: \"json\" (to stderr) or a file path (F1)")
 		outputFlag  = flag.String("output", "", "one-shot output format: \"json\" prints a single result object to stdout (F5)")
 		sandboxFlag = flag.Bool("sandbox", false, "confine writes to the project, worktrees, cubcoder state and build caches (Linux/Landlock); commands can't write elsewhere (env CUBCODER_SANDBOX=1) (F7)")
+		maxTime     = flag.Duration("max-time", 0, "stop the whole run after this wall-clock duration (e.g. 10m); 0 = no limit (F9)")
+		maxTotTok   = flag.Int("max-total-tokens", 0, "stop the whole run after this many total tokens (input+output, workers included); 0 = no limit (F9)")
+		maxIdle     = flag.Duration("max-idle", 0, "stop the run if no tool runs for this long (a stall), e.g. 8m; 0 = no limit (F9)")
+		interactive = flag.Bool("i", false, "run the prompt, then stay in the REPL in the same session instead of exiting (F10)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	var attachPaths stringList
@@ -225,9 +230,10 @@ flags:
 		return
 	}
 
-	// -output json (one-shot) prints one result object to stdout; set this early
-	// so startup banners stay off stdout (F5).
-	outputJSON = len(flag.Args()) > 0 && *outputFlag == "json"
+	// -i runs the initial prompt and then stays in the REPL, so it is an
+	// interactive session, not a one-shot (F10). -output json implies a one-shot.
+	oneShotArgs := len(flag.Args()) > 0 && !*interactive
+	outputJSON = oneShotArgs && *outputFlag == "json"
 
 	// When no -profile is given, restore the one last used in the REPL so the
 	// session reopens on the backend the user last chose. An explicit -profile
@@ -375,6 +381,14 @@ flags:
 	leadJobs = leadTools.Jobs()
 	ag.PendingNotes = leadJobs.Drain
 	ag.RunningJobsNote = leadJobs.RunningNote
+
+	// Run limits (F9): a watchdog caps total time and stalls; tokens are checked
+	// inline as usage arrives. Cancels the current turn when any limit trips.
+	limits = newLimiter(runLimits{maxTime: *maxTime, maxTokens: *maxTotTok, maxIdle: *maxIdle}, cancelCurrentTurn)
+	ag.OnActivity = limits.activity
+	if limits.lim.enabled() {
+		go limits.watch()
+	}
 	ag.Spinner = &spinner{
 		enabled: isTerminal(os.Stdout),
 		workers: coord.List,
@@ -575,8 +589,7 @@ flags:
 
 	// Built-in notifications (F3): off in one-shot runs (scripts), which is where
 	// a stray bell or OSC escape would be noise.
-	oneShot := len(flag.Args()) > 0
-	notifier = notify.New(cfg.Notify, os.Stdout, !oneShot, isTerminal(os.Stdout))
+	notifier = notify.New(cfg.Notify, os.Stdout, !oneShotArgs, isTerminal(os.Stdout))
 
 	// Usage logging (F5): one line per model request, even under -no-save. Also
 	// sum totals for a -output json run.
@@ -585,6 +598,7 @@ flags:
 		usageIn += u.InputTokens
 		usageOut += u.OutputTokens
 		usageCached += u.CachedTokens
+		limits.addTokens(u.InputTokens + u.OutputTokens) // F9 token cap
 		if usageErr == nil {
 			_ = usage.Append(usagePath, usage.Record{
 				Session: sess.ID, Model: cfg.Model,
@@ -637,8 +651,23 @@ flags:
 		}
 	}
 
-	// One-shot mode: prompt passed as args.
-	if args := flag.Args(); len(args) > 0 {
+	// -i: run the prompt as the first turn, then fall into the REPL in the same
+	// session (F10). Interactive, so ask_user prompts inline rather than pausing.
+	if *interactive && len(flag.Args()) > 0 {
+		prompt := strings.Join(flag.Args(), " ")
+		snapshotTurn(sess, cwd, prompt, ag)
+		turnErr := run(ag, stdin, ui, prompt)
+		persist()
+		if asLimit(turnErr) != nil { // a run limit ends the session before the REPL
+			endSession()
+			title.Clear()
+			os.Exit(exitCode(turnErr))
+		}
+		// fall through to the interactive REPL below
+	}
+
+	// One-shot mode: prompt passed as args (but not -i, handled above).
+	if args := flag.Args(); len(args) > 0 && !*interactive {
 		if con != nil {
 			con.AskChoice = nil // one-shot: ask_user pauses the run instead of prompting (F4)
 		}
@@ -1048,8 +1077,13 @@ flags:
 			continue
 		}
 		snapshotTurn(sess, cwd, line, ag)
-		run(ag, stdin, ui, line)
+		turnErr := run(ag, stdin, ui, line)
 		persist()
+		if asLimit(turnErr) != nil { // F9: a run limit ends the whole session
+			endSession()
+			title.Clear()
+			os.Exit(exitCode(turnErr))
+		}
 		hot = warnHeadroom(ag, hot)
 	}
 }
@@ -1771,6 +1805,27 @@ var usageIn, usageOut, usageCached int
 // leadJobs is the lead agent's background-job manager (F6); killed on exit.
 var leadJobs *tools.JobManager
 
+// limits enforces whole-run time/token/idle limits (F9), nil when none are set.
+var limits *limiter
+
+// turnCancel cancels the turn currently in flight, for the limiter and any other
+// out-of-band stop. Registered by runTurn.
+var (
+	turnCancelMu sync.Mutex
+	turnCancelFn func()
+)
+
+func setTurnCancel(c func()) { turnCancelMu.Lock(); turnCancelFn = c; turnCancelMu.Unlock() }
+func clearTurnCancel()       { turnCancelMu.Lock(); turnCancelFn = nil; turnCancelMu.Unlock() }
+func cancelCurrentTurn() {
+	turnCancelMu.Lock()
+	c := turnCancelFn
+	turnCancelMu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
 func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
 	return runTurn(ag, in, ui, func(ctx context.Context) error {
 		return ag.Run(ctx, input)
@@ -1782,14 +1837,16 @@ func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
 // an API/auth/tool error). Interactive callers ignore it; the one-shot path
 // maps it to the process exit code (exitCode).
 func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Context) error) error {
-	ctx := context.Background()
+	// Always cancellable, and registered so the run-limit watchdog (F9) can stop
+	// this turn regardless of mode.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	setTurnCancel(cancel)
+	defer clearTurnCancel()
 	// Esc-to-interrupt needs the raw-mode REPL: off a tty (one-shot, piped)
 	// there is no live keystroke stream to watch, and Ctrl-C already covers
 	// aborting a script.
 	if in != nil && in.raw {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
 		activeCancel = cancel
 		defer func() { activeCancel = nil }()
 		if w := startEscWatcher(cancel); w != nil {
@@ -1808,8 +1865,15 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	before, window := ag.ContextUsage()
 	start := time.Now()
 	err := fn(ctx)
+	// A limit tripped mid-turn cancels the context; convert that into a distinct
+	// limit error with a summary of what's left (F9).
+	if reason := limits.tripped(); reason != "" && errors.Is(err, context.Canceled) {
+		err = &limitError{reason: reason, remaining: remainingSummary(ag.OpenTodos(), leadJobs.RunningNote())}
+	}
 	if err != nil && !outputJSON {
 		switch {
+		case asLimit(err) != nil:
+			fmt.Fprintf(os.Stderr, "%sstopped: %v%s\n", yellow, err, reset)
 		case errors.Is(err, context.Canceled):
 			fmt.Println(dim + "(interrupted — conversation kept; send a new message to continue)" + reset)
 		case asQuestion(err) != nil:
@@ -1933,7 +1997,19 @@ func exitCode(err error) int {
 	if asQuestion(err) != nil {
 		return 4 // paused on an ask_user question; answer and -resume (F4)
 	}
+	if asLimit(err) != nil {
+		return 5 // hit a configured run limit (F9)
+	}
 	return 1
+}
+
+// asLimit returns the run-limit error an error carries, or nil.
+func asLimit(err error) *limitError {
+	var le *limitError
+	if errors.As(err, &le) {
+		return le
+	}
+	return nil
 }
 
 // asQuestion returns the ask_user question an error carries, or nil.

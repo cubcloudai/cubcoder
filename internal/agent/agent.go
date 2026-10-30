@@ -70,6 +70,10 @@ type Agent struct {
 	// for an end-of-turn reminder (F6).
 	PendingNotes    func() []string
 	RunningJobsNote func() string
+	// OnActivity, if set, is called with running=true just before a tool runs and
+	// running=false just after, so a no-progress watchdog can tell a stalled run
+	// from one with a long tool in flight (F9).
+	OnActivity func(running bool)
 	// Spinner shows progress while waiting on the model or a running tool.
 	Spinner Spinner
 
@@ -552,6 +556,10 @@ func openTodos(todos []Todo) []Todo {
 	return out
 }
 
+// OpenTodos returns the text of the still-open plan items, for a "what's left"
+// summary when a run stops early (F9).
+func (a *Agent) OpenTodos() []string { return openTodoContents(a.todos) }
+
 // openTodoContents returns the text of the still-open plan items.
 func openTodoContents(todos []Todo) []string {
 	open := openTodos(todos)
@@ -961,6 +969,9 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 	if !tool.Quiet {
 		a.spin("running " + tc.Name)
 	}
+	if a.OnActivity != nil {
+		a.OnActivity(true)
+	}
 	start := time.Now()
 	var out string
 	var images []provider.Image
@@ -971,6 +982,9 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 		out, err = tool.Run(ctx, tc.Args)
 	}
 	ms := time.Since(start).Milliseconds()
+	if a.OnActivity != nil {
+		a.OnActivity(false)
+	}
 	if !tool.Quiet {
 		a.spinStop()
 	}
