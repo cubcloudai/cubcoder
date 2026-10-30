@@ -30,6 +30,7 @@ import (
 	"cubcoder/internal/notify"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
+	"cubcoder/internal/sandbox"
 	"cubcoder/internal/session"
 	"cubcoder/internal/tools"
 	"cubcoder/internal/usage"
@@ -193,6 +194,7 @@ func main() {
 		noSave      = flag.Bool("no-save", false, "don't save this session to ~/.cubcoder/sessions (env CUBCODER_NO_SAVE=1)")
 		eventsFlag  = flag.String("events", "", "stream lifecycle events as NDJSON: \"json\" (to stderr) or a file path (F1)")
 		outputFlag  = flag.String("output", "", "one-shot output format: \"json\" prints a single result object to stdout (F5)")
+		sandboxFlag = flag.Bool("sandbox", false, "confine writes to the project, worktrees, cubcoder state and build caches (Linux/Landlock); commands can't write elsewhere (env CUBCODER_SANDBOX=1) (F7)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	var attachPaths stringList
@@ -621,6 +623,17 @@ flags:
 		if err := attachDoc(ag, docPath, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "%serror: attach %s: %v%s\n", red, docPath, err, reset)
 			os.Exit(1)
+		}
+	}
+
+	// Sandbox (F7): restrict writes before the first tool runs, so every command
+	// (and worker) inherits it. Best-effort — if the kernel lacks Landlock we warn
+	// and lean on the workspace guard (which still limits the lead's file tools).
+	if sv := os.Getenv("CUBCODER_SANDBOX"); *sandboxFlag || (sv != "" && sv != "0") {
+		if err := sandbox.Apply(sandboxWritable(cwd, allowPaths)); err != nil {
+			fmt.Fprintf(os.Stderr, "%swarning: -sandbox not enforced (%v); commands are not confined%s\n", yellow, err, reset)
+		} else if !outputJSON {
+			fmt.Printf("%ssandbox on — writes confined to the project, caches, and temp%s\n", dim, reset)
 		}
 	}
 
@@ -1246,6 +1259,27 @@ func envBlock(cwd string) string {
 	zone, _ := now.Zone()
 	return fmt.Sprintf("\n\nEnvironment:\n- Date: %s (%s), timezone %s\n- OS: %s\n- Shell for run_command: %s\n- Working directory: %s",
 		now.Format("2006-01-02"), now.Format("Monday"), zone, runtime.GOOS, tools.ShellLabel(), cwd)
+}
+
+// sandboxWritable is the set of directories writes are allowed under when
+// -sandbox is on (F7): the project and its git root, cubcoder's own state, the
+// temp dir (worker worktrees and job logs), the build/package caches, and any
+// -allow-path dirs. Everything else becomes read-only.
+func sandboxWritable(cwd string, allowPaths []string) []string {
+	set := []string{cwd}
+	if top, err := checkpoint.Toplevel(cwd); err == nil {
+		set = append(set, top)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, d := range []string{".cubcoder", ".cache", ".npm", ".cargo", ".rustup", "go"} {
+			set = append(set, filepath.Join(home, d))
+		}
+	}
+	// /dev is writable: /dev/null, /dev/tty, /dev/pts, /dev/urandom etc. are used
+	// by nearly every program (git opens /dev/null read-write). These are devices,
+	// not user data, so this doesn't weaken the point of the sandbox.
+	set = append(set, os.TempDir(), "/tmp", "/dev")
+	return append(set, allowPaths...)
 }
 
 // cubcoderSecretPaths lists the files and directories holding cubcoder's own
