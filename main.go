@@ -163,6 +163,12 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "hooks":
+			if err := runHooksCmd(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
+				os.Exit(1)
+			}
+			return
 		}
 	}
 
