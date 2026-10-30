@@ -7,6 +7,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -45,7 +46,8 @@ Trust and safety:
 Honesty about verification:
 - A build or test counts as passing only if you ran its command THIS turn and saw it exit 0. Never call work "verified", "passing", or "tested" otherwise; if you could not run the check, say so plainly.
 - Never edit a test, a fixture, or an expected value to make a check pass. If a test looks wrong, report it to the user instead of changing it. Protected files refuse writes — do not try to bypass them.
-- When you report a command's result, state the exit code you saw.`
+- When you report a command's result, state the exit code you saw.
+- Use ask_user only for a decision that genuinely changes the outcome and that you cannot settle by reading a file or running a command. Prefer a sensible default and proceed; ask at most once or twice in a run.`
 
 // Agent owns the conversation and drives the loop.
 type Agent struct {
@@ -400,6 +402,7 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 
 		var sigParts []string
+		var stopErr error
 		anyErr, anyMut := false, false
 		for _, tc := range resp.ToolCalls {
 			// After a user interrupt (Esc) stop launching tools, but still
@@ -407,10 +410,11 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 			// makes the gateway reject the whole conversation next turn.
 			var result string
 			var images []provider.Image
+			var ctrl error
 			if ctx.Err() != nil {
 				result = "Error: interrupted by the user before this tool ran."
 			} else {
-				result, images = a.dispatch(ctx, tc)
+				result, images, ctrl = a.dispatch(ctx, tc)
 			}
 			a.messages = append(a.messages, provider.Message{
 				Role:       "tool",
@@ -419,6 +423,9 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 				Name:       tc.Name,
 				Images:     images,
 			})
+			if ctrl != nil {
+				stopErr = ctrl
+			}
 			sigParts = append(sigParts, tc.Name, tc.Args, result)
 			if strings.HasPrefix(result, "Error:") {
 				anyErr = true
@@ -429,6 +436,11 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// A tool asked to stop the run (ask_user with no way to prompt, F4): the
+		// results are recorded, so return the control error now to pause cleanly.
+		if stopErr != nil {
+			return stopErr
 		}
 
 		// Loop breaker: a run that repeats the same failing or mutating step with
@@ -873,14 +885,16 @@ func cutMiddle(s string, max, tailLen int, noteFmt string) string {
 
 // dispatch runs one tool call. ctx is the turn's context; passing it into
 // Tool.Run is what lets a user interrupt (Esc) kill a tool already running,
-// instead of waiting for it to finish on its own.
-func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []provider.Image) {
+// instead of waiting for it to finish on its own. The third return is a control
+// error that stops the run (ask_user in a non-interactive run, F4); the tool
+// result is still produced so history stays valid for -resume.
+func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []provider.Image, error) {
 	if a.OnToolCall != nil {
 		a.OnToolCall(tc.Name, tc.Args)
 	}
 	tool, ok := a.Tools.Get(tc.Name)
 	if !ok {
-		return fmt.Sprintf("Error: unknown tool %q", tc.Name), nil
+		return fmt.Sprintf("Error: unknown tool %q", tc.Name), nil, nil
 	}
 	// Validate arguments before prompting or running: a weaker local model often
 	// omits a required field. Hand it a specific correction instead of running
@@ -890,14 +904,14 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 		if a.OnToolResult != nil {
 			a.OnToolResult(tc.Name, out)
 		}
-		return out, nil
+		return out, nil, nil
 	}
 	if a.planMode && planBlocked(tc.Name) {
 		out := "Error: plan mode is read-only; use todo_write to record the plan, then stop."
 		if a.OnToolResult != nil {
 			a.OnToolResult(tc.Name, out)
 		}
-		return out, nil
+		return out, nil, nil
 	}
 	// pre_tool hook (F1): can refuse the call before it runs. The refusal becomes
 	// the tool result, framed so the model does not try to work around it.
@@ -907,11 +921,11 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 			if a.OnToolResult != nil {
 				a.OnToolResult(tc.Name, out)
 			}
-			return out, nil
+			return out, nil, nil
 		}
 	}
 	if tool.Mutating && a.Confirm != nil && !a.Confirm(tc.Name, tc.Args) {
-		return "Error: the user denied permission to run this tool.", nil
+		return "Error: the user denied permission to run this tool.", nil, nil
 	}
 	// Quiet tools (e.g. wait_for_agents) render their own live progress, so the
 	// spinner would fight them for the terminal line — leave it off for those.
@@ -931,8 +945,18 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 	if !tool.Quiet {
 		a.spinStop()
 	}
+	var stop error
 	if err != nil {
-		out, images = "Error: "+err.Error(), nil
+		var askErr *tools.AskUserError
+		if errors.As(err, &askErr) {
+			// ask_user couldn't prompt (one-shot/-yes/worker): record a valid tool
+			// result so -resume works, and stop the run with the question (F4).
+			out = fmt.Sprintf("Paused — put this to the user: %q (options: %s). Awaiting the answer; it arrives as the next message.", askErr.Question, strings.Join(askErr.Options, " / "))
+			images = nil
+			stop = err
+		} else {
+			out, images = "Error: "+err.Error(), nil
+		}
 	}
 	out = capToolResult(out) // what the model sees is what the display shows
 	if a.Hooks != nil {
@@ -942,7 +966,7 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 	if a.OnToolResult != nil {
 		a.OnToolResult(tc.Name, out)
 	}
-	return out, images
+	return out, images, stop
 }
 
 // toolOutcome derives an exit code and timed-out flag for a post_tool payload.

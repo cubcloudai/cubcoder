@@ -166,6 +166,12 @@ type Console struct {
 	// is "read" or "write"; path is the absolute path. Nil disables prompting,
 	// so out-of-bounds access is denied.
 	AskAccess func(verb, path string) Grant
+	// AskChoice, when set, poses a multiple-choice question on the terminal and
+	// returns the chosen option's index, or -1 if it couldn't be answered. Set
+	// only for the interactive REPL; nil elsewhere (one-shot, -yes, workers), in
+	// which case ask_user pauses the run so a human or the lead can answer and
+	// resume (see askUser).
+	AskChoice func(question string, options []string) int
 
 	mu     sync.Mutex
 	sudoPW []byte // session sudo password; memory only, never persisted
@@ -252,6 +258,7 @@ func newRegistry(root string, con *Console, g *Guard) *Registry {
 	r.register(applyPatch(root, g, r.changes))
 	r.register(editFile(root, g, r.changes))
 	r.register(runCommand(root, con))
+	r.register(askUser(con))
 	return r
 }
 

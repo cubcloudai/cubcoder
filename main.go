@@ -418,6 +418,35 @@ flags:
 				return tools.GrantNone
 			}
 		}
+		// ask_user: a numbered multiple-choice prompt in the interactive REPL
+		// (F4). Nil in one-shot (set below), so ask_user there pauses the run.
+		con.AskChoice = func(question string, options []string) int {
+			events.Emit(hooks.Question, "", map[string]any{"question": question}) // F1
+			notifier.Notify("waiting for your answer")                            // F3
+			stdin.inject(activeEsc.Pause())
+			defer activeEsc.Resume()
+			fmt.Printf("\n%s%s%s\n", yellow, question, reset)
+			for i, o := range options {
+				fmt.Printf("  %d. %s\n", i+1, o)
+			}
+			line, err := stdin.ReadLine(fmt.Sprintf("%schoose 1-%d: %s", green, len(options), reset))
+			if errors.Is(err, errEsc) {
+				if activeCancel != nil {
+					activeCancel()
+				}
+				return -1
+			}
+			s := strings.TrimSpace(line)
+			if n, e := strconv.Atoi(s); e == nil && n >= 1 && n <= len(options) {
+				return n - 1
+			}
+			for i, o := range options { // also accept the exact option text
+				if strings.EqualFold(s, o) {
+					return i
+				}
+			}
+			return -1
+		}
 	}
 
 	ui := &turnUI{md: newMDRenderer(isTerminal(os.Stdout))}
@@ -567,12 +596,18 @@ flags:
 
 	// One-shot mode: prompt passed as args.
 	if args := flag.Args(); len(args) > 0 {
+		if con != nil {
+			con.AskChoice = nil // one-shot: ask_user pauses the run instead of prompting (F4)
+		}
 		prompt := strings.Join(args, " ")
 		snapshotTurn(sess, cwd, prompt, ag)
 		err := run(ag, stdin, ui, prompt)
 		persist()
 		reportExit(coord)
 		endSession() // F1: session_end + drain hooks
+		if qe := asQuestion(err); qe != nil {
+			fmt.Printf("%sto answer: cubcoder -resume %s \"<your choice>\"%s\n", dim, sess.ID, reset)
+		}
 		if code := exitCode(err); code != 0 {
 			title.Clear() // os.Exit skips the deferred cleanup
 			os.Exit(code)
@@ -1686,9 +1721,16 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	start := time.Now()
 	err := fn(ctx)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		switch {
+		case errors.Is(err, context.Canceled):
 			fmt.Println(dim + "(interrupted — conversation kept; send a new message to continue)" + reset)
-		} else {
+		case asQuestion(err) != nil:
+			qe := asQuestion(err)
+			fmt.Printf("\n%scubcoder needs a decision:%s %s\n", yellow, reset, qe.Question)
+			for i, o := range qe.Options {
+				fmt.Printf("  %s%d.%s %s\n", green, i+1, reset, o)
+			}
+		default:
 			fmt.Fprintf(os.Stderr, "%serror: %v%s\n", red, err, reset)
 		}
 	}
@@ -1797,7 +1839,19 @@ func exitCode(err error) int {
 	if errors.As(err, &re) {
 		return 3 // same "agent gave up without finishing" family as max-iters
 	}
+	if asQuestion(err) != nil {
+		return 4 // paused on an ask_user question; answer and -resume (F4)
+	}
 	return 1
+}
+
+// asQuestion returns the ask_user question an error carries, or nil.
+func asQuestion(err error) *tools.AskUserError {
+	var qe *tools.AskUserError
+	if errors.As(err, &qe) {
+		return qe
+	}
+	return nil
 }
 
 func snapshotTurn(sess *session.Session, cwd, prompt string, ag *agent.Agent) {
