@@ -47,6 +47,18 @@ type Config struct {
 	TopP            *float64
 	TopK            *int
 	PresencePenalty *float64
+
+	// Notify configures built-in desktop notifications (F3).
+	Notify NotifyConfig
+}
+
+// NotifyConfig controls built-in desktop notifications (F3). Via is off, bell,
+// osc (OSC 777), osc9 (OSC 9), or command (run Command with the title and text
+// as arguments). AfterSeconds is the minimum turn length that notifies on end.
+type NotifyConfig struct {
+	Via          string `json:"via,omitempty"`
+	AfterSeconds int    `json:"after_seconds,omitempty"`
+	Command      string `json:"notify_command,omitempty"`
 }
 
 const (
@@ -102,6 +114,9 @@ type FileConfig struct {
 	// commands fired on it (F1). Round-tripped here so `config set` never drops
 	// it; the hooks package consumes it.
 	Hooks map[string][]HookEntry `json:"hooks,omitempty"`
+
+	// Notify configures built-in desktop notifications (F3).
+	Notify *NotifyConfig `json:"notify,omitempty"`
 
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
@@ -304,7 +319,21 @@ func Load(baseURL, apiKey, model, anthropicKey, profile string, maxTokens, conte
 		TopP:               firstFloatPtr(envFloatPtr("CUBCODER_TOP_P"), fc.TopP),
 		TopK:               firstIntPtr(envIntPtr("CUBCODER_TOP_K"), fc.TopK),
 		PresencePenalty:    firstFloatPtr(envFloatPtr("CUBCODER_PRESENCE_PENALTY"), fc.PresencePenalty),
+		Notify:             notifyFrom(fc.Notify),
 	}
+}
+
+// notifyFrom resolves the notify config, letting CUBCODER_NOTIFY override the
+// delivery method (handy for a quick one-off).
+func notifyFrom(fc *NotifyConfig) NotifyConfig {
+	var n NotifyConfig
+	if fc != nil {
+		n = *fc
+	}
+	if v := os.Getenv("CUBCODER_NOTIFY"); v != "" {
+		n.Via = v
+	}
+	return n
 }
 
 func envFloatPtr(name string) *float64 {

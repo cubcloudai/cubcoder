@@ -27,6 +27,7 @@ import (
 	"cubcoder/internal/checkpoint"
 	"cubcoder/internal/config"
 	"cubcoder/internal/hooks"
+	"cubcoder/internal/notify"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 	"cubcoder/internal/session"
@@ -429,6 +430,7 @@ flags:
 			return true
 		}
 		events.Emit(hooks.PermissionRequest, "", map[string]any{"tool": name}) // F1
+		notifier.Notify("waiting for approval: " + name)                       // F3
 		stdin.inject(activeEsc.Pause())                                        // the prompt owns the terminal now
 		defer activeEsc.Resume()
 		fmt.Print(preview(name, args))
@@ -521,11 +523,22 @@ flags:
 			events = hooks.New(sess.ID, sessPath, cwd, fcHooks.Hooks, eventsOut)
 			ag.Hooks = events
 			coord.WorkerHooks = events
-			coord.OnWorkerStart = func(name string) { events.Emit(hooks.WorkerStart, name, nil) }
-			coord.OnWorkerEnd = func(name, status string) {
-				events.Emit(hooks.WorkerEnd, name, map[string]any{"status": status})
-			}
 			events.Emit(hooks.SessionStart, "", nil)
+		}
+	}
+
+	// Built-in notifications (F3): off in one-shot runs (scripts), which is where
+	// a stray bell or OSC escape would be noise.
+	oneShot := len(flag.Args()) > 0
+	notifier = notify.New(cfg.Notify, os.Stdout, !oneShot, isTerminal(os.Stdout))
+
+	// Worker lifecycle: fire F1 events (nil-safe) and an F3 alert on failure.
+	// Set unconditionally so a worker failure notifies even without hooks.
+	coord.OnWorkerStart = func(name string) { events.Emit(hooks.WorkerStart, name, nil) }
+	coord.OnWorkerEnd = func(name, status string) {
+		events.Emit(hooks.WorkerEnd, name, map[string]any{"status": status})
+		if status == "error" {
+			notifier.Notify("worker " + name + " failed")
 		}
 	}
 
@@ -1632,6 +1645,9 @@ var activeCancel context.CancelFunc
 // hooks are configured and -events is off. Methods are nil-safe.
 var events *hooks.Dispatcher
 
+// notifier delivers built-in desktop notifications (F3). Methods are nil-safe.
+var notifier *notify.Notifier
+
 func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
 	return runTurn(ag, in, ui, func(ctx context.Context) error {
 		return ag.Run(ctx, input)
@@ -1683,8 +1699,29 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	}
 	reportEditedTests(ag.Tools.Changes())
 	emitTurnEnd(ui, err, after) // F1
-	notifyTurnDone(elapsed)
+	notifyTurnEnd(ui, err, elapsed)
 	return err
+}
+
+// notifyTurnEnd sends a desktop notification when a turn ends (F3): a
+// duration-gated "Done …"/"Stopped at max-iters" for a normal finish, or an
+// immediate alert on a real error.
+func notifyTurnEnd(ui *turnUI, err error, elapsed time.Duration) {
+	toolsN := 0
+	if ui != nil {
+		toolsN = ui.tools
+	}
+	switch {
+	case err == nil || errors.Is(err, context.Canceled):
+		notifier.TurnEnded(elapsed, fmt.Sprintf("Done: %d tool%s, %s", toolsN, plural(toolsN, "", "s"), elapsed.Round(time.Second)))
+	default:
+		var me *agent.MaxItersError
+		if errors.As(err, &me) {
+			notifier.TurnEnded(elapsed, "Stopped at max-iters")
+		} else {
+			notifier.Notify("Run ended with an error") // errors alert regardless of length
+		}
+	}
 }
 
 // emitTurnEnd fires the turn_end event (and an error event first on a real
