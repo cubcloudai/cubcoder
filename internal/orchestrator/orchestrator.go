@@ -167,6 +167,13 @@ type Coordinator struct {
 	// own git identity. The committer stays the user either way.
 	CommitAuthor string
 
+	// WorkerHooks is attached to each worker agent so tool-call events fire for
+	// workers too, with the worker's name set (F1). OnWorkerStart/OnWorkerEnd, if
+	// set, fire the worker lifecycle events.
+	WorkerHooks   agent.ToolHooks
+	OnWorkerStart func(name string)
+	OnWorkerEnd   func(name, status string)
+
 	mu      sync.Mutex
 	workers map[string]*Worker
 	order   []string
@@ -213,6 +220,8 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 		os.RemoveAll(dir)
 		return nil, fmt.Errorf("build worker: %w", err)
 	}
+	ag.Hooks = c.WorkerHooks // tool events fire for the worker too (F1)
+	ag.WorkerName = name
 
 	w := &Worker{
 		ID: id, Name: name, Task: task, Branch: branch, Worktree: dir,
@@ -231,11 +240,21 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 	c.order = append(c.order, id)
 	c.mu.Unlock()
 
+	if c.OnWorkerStart != nil {
+		c.OnWorkerStart(name)
+	}
 	go func() {
 		runErr := ag.Run(ctx, task)
 		logWorkerChanges(w, ag.Tools.Changes())
 		if runErr == nil {
 			c.commitWork(w)
+		}
+		if c.OnWorkerEnd != nil {
+			status := "done"
+			if runErr != nil {
+				status = "error"
+			}
+			c.OnWorkerEnd(name, status)
 		}
 		w.finish(runErr)
 	}()

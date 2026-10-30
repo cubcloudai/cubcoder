@@ -98,6 +98,11 @@ type FileConfig struct {
 	TopK            *int     `json:"top_k,omitempty"`
 	PresencePenalty *float64 `json:"presence_penalty,omitempty"`
 
+	// Hooks maps a lifecycle event name (pre_tool, post_tool, turn_end, …) to the
+	// commands fired on it (F1). Round-tripped here so `config set` never drops
+	// it; the hooks package consumes it.
+	Hooks map[string][]HookEntry `json:"hooks,omitempty"`
+
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
 	Profiles map[string]Profile `json:"profiles,omitempty"`
@@ -106,6 +111,18 @@ type FileConfig struct {
 	// next launch, when no -profile flag is given, cubcoder restores it so the
 	// session reopens on the backend the user last chose instead of the defaults.
 	LastProfile string `json:"last_profile,omitempty"`
+}
+
+// HookEntry is one command fired on a lifecycle event (F1). Match, for tool
+// events (pre_tool/post_tool), is a regexp tested against the tool name; empty
+// matches every tool. Timeout is in seconds (0 uses a default). Fail "closed"
+// makes a pre_tool hook that errors or times out refuse the call instead of
+// allowing it.
+type HookEntry struct {
+	Match   string `json:"match,omitempty"`
+	Command string `json:"command"`
+	Timeout int    `json:"timeout,omitempty"`
+	Fail    string `json:"fail,omitempty"`
 }
 
 // Profile is a saved backend: the endpoint, model, and key(s) that together

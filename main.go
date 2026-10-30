@@ -26,6 +26,7 @@ import (
 	"cubcoder/internal/banner"
 	"cubcoder/internal/checkpoint"
 	"cubcoder/internal/config"
+	"cubcoder/internal/hooks"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
 	"cubcoder/internal/session"
@@ -182,6 +183,7 @@ func main() {
 		contFlag    = flag.Bool("continue", false, "resume the most recent session started in this directory")
 		resumeID    = flag.String("resume", "", "resume a saved session by id (or unique prefix; see `cubcoder sessions`)")
 		noSave      = flag.Bool("no-save", false, "don't save this session to ~/.cubcoder/sessions (env CUBCODER_NO_SAVE=1)")
+		eventsFlag  = flag.String("events", "", "stream lifecycle events as NDJSON: \"json\" (to stderr) or a file path (F1)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	var attachPaths stringList
@@ -420,7 +422,8 @@ flags:
 		if cfg.AutoApprove {
 			return true
 		}
-		stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
+		events.Emit(hooks.PermissionRequest, "", map[string]any{"tool": name}) // F1
+		stdin.inject(activeEsc.Pause())                                        // the prompt owns the terminal now
 		defer activeEsc.Resume()
 		fmt.Print(preview(name, args))
 		line, err := stdin.ReadLine(fmt.Sprintf("%sallow %s? [y/N, a=always] %s", green, name, reset))
@@ -488,6 +491,38 @@ flags:
 		}
 		fmt.Printf("%sresumed session %s — %s (%d messages, last active %s)%s\n", dim, loaded.ID, loaded.Title, len(loaded.Messages)-1, ago(loaded.Updated), reset)
 	}
+	// Lifecycle events (F1): fire configured hooks and, with -events, an NDJSON
+	// stream. Set up once the session id exists so every event can carry it.
+	{
+		fcHooks, _ := config.LoadFile()
+		var eventsOut io.Writer
+		switch *eventsFlag {
+		case "":
+			// events off
+		case "json", "stderr":
+			eventsOut = os.Stderr
+		default:
+			if f, ferr := os.OpenFile(*eventsFlag, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr != nil {
+				fmt.Fprintf(os.Stderr, "%swarning: -events %s: %v%s\n", yellow, *eventsFlag, ferr, reset)
+			} else {
+				eventsOut = f
+				defer f.Close()
+			}
+		}
+		if len(fcHooks.Hooks) > 0 || eventsOut != nil {
+			sessDir, _ := session.Dir()
+			sessPath := filepath.Join(sessDir, sess.ID+".json")
+			events = hooks.New(sess.ID, sessPath, cwd, fcHooks.Hooks, eventsOut)
+			ag.Hooks = events
+			coord.WorkerHooks = events
+			coord.OnWorkerStart = func(name string) { events.Emit(hooks.WorkerStart, name, nil) }
+			coord.OnWorkerEnd = func(name, status string) {
+				events.Emit(hooks.WorkerEnd, name, map[string]any{"status": status})
+			}
+			events.Emit(hooks.SessionStart, "", nil)
+		}
+	}
+
 	persist := func() {
 		if !saving {
 			return
@@ -518,6 +553,7 @@ flags:
 		err := run(ag, stdin, ui, prompt)
 		persist()
 		reportExit(coord)
+		endSession() // F1: session_end + drain hooks
 		if code := exitCode(err); code != 0 {
 			title.Clear() // os.Exit skips the deferred cleanup
 			os.Exit(code)
@@ -539,7 +575,7 @@ flags:
 			defer cleanup()
 			sigs := make(chan os.Signal, 1)
 			signal.Notify(sigs, os.Interrupt)
-			go func() { <-sigs; cleanup(); os.Exit(130) }()
+			go func() { <-sigs; endSession(); cleanup(); os.Exit(130) }()
 		}
 	}
 	hot := false // tracks whether we've already warned about a near-full context
@@ -552,6 +588,7 @@ flags:
 		if err != nil { // EOF
 			fmt.Println()
 			reportExit(coord)
+			endSession() // F1
 			return
 		}
 		line = strings.TrimSpace(line)
@@ -562,6 +599,7 @@ flags:
 		switch {
 		case line == "exit" || line == "quit":
 			reportExit(coord)
+			endSession() // F1
 			return
 		case line == "/reset":
 			// The old session stays on disk as it was; a fresh id starts here so
@@ -1584,6 +1622,10 @@ var activeEsc *escWatcher
 // pump goroutine, which the command joins before its tool returns.
 var activeCancel context.CancelFunc
 
+// events is the lifecycle-event dispatcher for this session (F1), nil when no
+// hooks are configured and -events is off. Methods are nil-safe.
+var events *hooks.Dispatcher
+
 func run(ag *agent.Agent, in *lineReader, ui *turnUI, input string) error {
 	return runTurn(ag, in, ui, func(ctx context.Context) error {
 		return ag.Run(ctx, input)
@@ -1616,7 +1658,8 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 	if ui != nil {
 		ui.reset()
 	}
-	ag.Tools.ResetChanges() // track only this turn's file changes (CC-13)
+	ag.Tools.ResetChanges()                  // track only this turn's file changes (CC-13)
+	events.Emit(hooks.PromptSubmit, "", nil) // F1
 	before, window := ag.ContextUsage()
 	start := time.Now()
 	err := fn(ctx)
@@ -1628,13 +1671,48 @@ func runTurn(ag *agent.Agent, in *lineReader, ui *turnUI, fn func(context.Contex
 		}
 	}
 	elapsed := time.Since(start)
+	after, _ := ag.ContextUsage()
 	if ui != nil {
-		after, _ := ag.ContextUsage()
 		ui.printFooter(elapsed, before, after, window)
 	}
 	reportEditedTests(ag.Tools.Changes())
+	emitTurnEnd(ui, err, after) // F1
 	notifyTurnDone(elapsed)
 	return err
+}
+
+// emitTurnEnd fires the turn_end event (and an error event first on a real
+// failure) with the turn's status, tool count, and token usage (F1).
+func emitTurnEnd(ui *turnUI, err error, tokens int) {
+	status := "done"
+	switch {
+	case err == nil || errors.Is(err, context.Canceled):
+		status = "done"
+	default:
+		var me *agent.MaxItersError
+		if errors.As(err, &me) {
+			status = "max_iters"
+		} else {
+			status = "error"
+			events.Emit(hooks.ErrorEvent, "", map[string]any{
+				"kind":    "turn",
+				"status":  status,
+				"message": err.Error(),
+			})
+		}
+	}
+	toolsN := 0
+	if ui != nil {
+		toolsN = ui.tools
+	}
+	events.Emit(hooks.TurnEnd, "", map[string]any{"status": status, "tools": toolsN, "tokens": tokens})
+}
+
+// endSession fires session_end and drains background hooks. Safe when no
+// dispatcher is active (events is nil).
+func endSession() {
+	events.Emit(hooks.SessionEnd, "", nil)
+	events.Close()
 }
 
 // reportEditedTests surfaces any test files changed this turn, so a locked test

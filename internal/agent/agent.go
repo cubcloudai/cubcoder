@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"cubcoder/internal/provider"
@@ -61,6 +62,12 @@ type Agent struct {
 	OnToolResult func(name, result string)
 	// Spinner shows progress while waiting on the model or a running tool.
 	Spinner Spinner
+
+	// Hooks, if set, receives tool-call lifecycle events and can refuse a call
+	// (F1). WorkerName is "" for the lead and the worker's name for a delegated
+	// worker, so a hook can tell them apart.
+	Hooks      ToolHooks
+	WorkerName string
 
 	systemPrompt string
 	messages     []provider.Message
@@ -445,6 +452,15 @@ func (a *Agent) Run(ctx context.Context, userInput string) error {
 		}
 	}
 	return &MaxItersError{N: a.MaxIters, Open: openTodoContents(a.todos)}
+}
+
+// ToolHooks receives tool-call lifecycle events (F1). RunPreTool runs before a
+// call and may refuse it (allow=false, with a message the model sees as the
+// result); RunPostTool runs after, with the outcome. The hooks package's
+// Dispatcher implements this.
+type ToolHooks interface {
+	RunPreTool(worker, tool, args string) (allow bool, refusal string)
+	RunPostTool(worker, tool, args string, exitCode *int, timedOut bool, ms int64)
 }
 
 // MaxItersError is returned when a request hits the tool-iteration cap before
@@ -883,6 +899,17 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 		}
 		return out, nil
 	}
+	// pre_tool hook (F1): can refuse the call before it runs. The refusal becomes
+	// the tool result, framed so the model does not try to work around it.
+	if a.Hooks != nil {
+		if allow, refusal := a.Hooks.RunPreTool(a.WorkerName, tc.Name, tc.Args); !allow {
+			out := "Error: " + refusal + " — this is a policy refusal; do not try to work around it, report it to the user."
+			if a.OnToolResult != nil {
+				a.OnToolResult(tc.Name, out)
+			}
+			return out, nil
+		}
+	}
 	if tool.Mutating && a.Confirm != nil && !a.Confirm(tc.Name, tc.Args) {
 		return "Error: the user denied permission to run this tool.", nil
 	}
@@ -891,6 +918,7 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 	if !tool.Quiet {
 		a.spin("running " + tc.Name)
 	}
+	start := time.Now()
 	var out string
 	var images []provider.Image
 	var err error
@@ -899,6 +927,7 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 	} else {
 		out, err = tool.Run(ctx, tc.Args)
 	}
+	ms := time.Since(start).Milliseconds()
 	if !tool.Quiet {
 		a.spinStop()
 	}
@@ -906,8 +935,41 @@ func (a *Agent) dispatch(ctx context.Context, tc provider.ToolCall) (string, []p
 		out, images = "Error: "+err.Error(), nil
 	}
 	out = capToolResult(out) // what the model sees is what the display shows
+	if a.Hooks != nil {
+		code, timedOut := toolOutcome(tc.Name, out)
+		a.Hooks.RunPostTool(a.WorkerName, tc.Name, tc.Args, code, timedOut, ms)
+	}
 	if a.OnToolResult != nil {
 		a.OnToolResult(tc.Name, out)
 	}
 	return out, images
+}
+
+// toolOutcome derives an exit code and timed-out flag for a post_tool payload.
+// run_command results carry an "exit_code=N [timed_out=true]" header, which is
+// parsed; for any other tool the code is 0 on success or 1 when the result is
+// an error.
+func toolOutcome(name, out string) (*int, bool) {
+	if name == "run_command" {
+		head := out
+		if i := strings.IndexByte(head, '\n'); i >= 0 {
+			head = head[:i]
+		}
+		if strings.HasPrefix(head, "exit_code=") {
+			timedOut := strings.Contains(head, "timed_out=true")
+			rest := strings.TrimPrefix(head, "exit_code=")
+			if j := strings.IndexByte(rest, ' '); j >= 0 {
+				rest = rest[:j]
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil {
+				return &n, timedOut
+			}
+			return nil, timedOut
+		}
+	}
+	code := 0
+	if strings.HasPrefix(out, "Error:") {
+		code = 1
+	}
+	return &code, false
 }
