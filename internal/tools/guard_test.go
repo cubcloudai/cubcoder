@@ -23,9 +23,9 @@ func TestGuardInsideWorkspaceNeverPrompts(t *testing.T) {
 	ws := t.TempDir()
 	asked := 0
 	con := &Console{AskAccess: func(string, string) Grant { asked++; return GrantNone }}
-	g := newGuard([]string{ws}, con)
+	g := newGuard([]string{ws}, nil, con)
 
-	tool := writeFile("", g, nil)
+	tool := writeFile("", g, nil, nil)
 	if _, err := tool.Run(context.Background(), writeArgs(t, filepath.Join(ws, "a.txt"), "hi")); err != nil {
 		t.Fatalf("write inside workspace: %v", err)
 	}
@@ -37,9 +37,9 @@ func TestGuardInsideWorkspaceNeverPrompts(t *testing.T) {
 func TestGuardOutsideNonInteractiveDenies(t *testing.T) {
 	ws := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "x.txt")
-	g := newGuard([]string{ws}, nil) // no console => one-shot run
+	g := newGuard([]string{ws}, nil, nil) // no console => one-shot run
 
-	_, err := writeFile("", g, nil).Run(context.Background(), writeArgs(t, outside, "hi"))
+	_, err := writeFile("", g, nil, nil).Run(context.Background(), writeArgs(t, outside, "hi"))
 	if err == nil {
 		t.Fatal("expected out-of-workspace write to be denied")
 	}
@@ -62,8 +62,8 @@ func TestGuardGrantOnceIsCached(t *testing.T) {
 		}
 		return GrantOnce
 	}}
-	g := newGuard([]string{ws}, con)
-	tool := writeFile("", g, nil)
+	g := newGuard([]string{ws}, nil, con)
+	tool := writeFile("", g, nil, nil)
 
 	target := filepath.Join(outDir, "x.txt")
 	for i := 0; i < 2; i++ {
@@ -88,8 +88,8 @@ func TestGuardGrantDirCoversSubtree(t *testing.T) {
 	outDir := t.TempDir()
 	asked := 0
 	con := &Console{AskAccess: func(string, string) Grant { asked++; return GrantDir }}
-	g := newGuard([]string{ws}, con)
-	tool := writeFile("", g, nil)
+	g := newGuard([]string{ws}, nil, con)
+	tool := writeFile("", g, nil, nil)
 
 	if _, err := tool.Run(context.Background(), writeArgs(t, filepath.Join(outDir, "a.txt"), "hi")); err != nil {
 		t.Fatalf("first grant: %v", err)
@@ -115,12 +115,12 @@ func TestGuardReadGrantDoesNotCoverWrite(t *testing.T) {
 		verbs = append(verbs, verb)
 		return GrantOnce
 	}}
-	g := newGuard([]string{ws}, con)
+	g := newGuard([]string{ws}, nil, con)
 
 	if _, err := readFile("", g).Run(context.Background(), writeArgs(t, target, "")); err != nil {
 		t.Fatalf("read after grant: %v", err)
 	}
-	if _, err := writeFile("", g, nil).Run(context.Background(), writeArgs(t, target, "new")); err != nil {
+	if _, err := writeFile("", g, nil, nil).Run(context.Background(), writeArgs(t, target, "new")); err != nil {
 		t.Fatalf("write after read grant: %v", err)
 	}
 	if len(verbs) != 2 || verbs[0] != "read" || verbs[1] != "write" {
@@ -131,8 +131,8 @@ func TestGuardReadGrantDoesNotCoverWrite(t *testing.T) {
 func TestGuardDenyReturnsError(t *testing.T) {
 	ws := t.TempDir()
 	con := &Console{AskAccess: func(string, string) Grant { return GrantNone }}
-	g := newGuard([]string{ws}, con)
-	_, err := writeFile("", g, nil).Run(context.Background(), writeArgs(t, filepath.Join(t.TempDir(), "x.txt"), "hi"))
+	g := newGuard([]string{ws}, nil, con)
+	_, err := writeFile("", g, nil, nil).Run(context.Background(), writeArgs(t, filepath.Join(t.TempDir(), "x.txt"), "hi"))
 	if err == nil || !strings.Contains(err.Error(), "denied") {
 		t.Fatalf("expected a denial error, got: %v", err)
 	}
@@ -143,9 +143,9 @@ func TestGuardAllowPathExtendsWorkspace(t *testing.T) {
 	extra := t.TempDir()
 	asked := 0
 	con := &Console{AskAccess: func(string, string) Grant { asked++; return GrantNone }}
-	g := newGuard([]string{ws, extra}, con) // extra pre-granted via -allow-path
+	g := newGuard([]string{ws, extra}, nil, con) // extra pre-granted via -allow-path
 
-	if _, err := writeFile("", g, nil).Run(context.Background(), writeArgs(t, filepath.Join(extra, "a.txt"), "hi")); err != nil {
+	if _, err := writeFile("", g, nil, nil).Run(context.Background(), writeArgs(t, filepath.Join(extra, "a.txt"), "hi")); err != nil {
 		t.Fatalf("write into -allow-path dir: %v", err)
 	}
 	if asked != 0 {

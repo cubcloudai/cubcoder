@@ -17,7 +17,7 @@ type Change struct {
 	dest string // resolved write path (jailed)
 }
 
-func applyPatch(root string, g *Guard, tr *Tracker) *Tool {
+func applyPatch(root string, g *Guard, tr *Tracker, confine []string) *Tool {
 	return &Tool{
 		Name: "apply_patch",
 		Description: `Apply a patch to one or more files. Prefer this over edit_file for existing files: matching is whitespace- and indent-tolerant, and one call can change several files. Format:
@@ -62,6 +62,9 @@ A standard unified diff (--- a/ +++ b/) is also accepted. Do not include read_fi
 				}
 				if isProtected(dest) {
 					return "", protectedErr(c.Path)
+				}
+				if !confined(dest, confine) {
+					return "", confineErr(c.Path)
 				}
 				if err := g.authorize(dest, true); err != nil {
 					return "", err

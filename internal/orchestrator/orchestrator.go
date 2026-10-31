@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,9 +147,10 @@ func (w *Worker) finish(runErr error) {
 
 // WorkerFunc builds a bare worker agent rooted at worktree: its own provider,
 // a tool registry scoped to worktree, and auto-approve (background workers
-// can't prompt). The Coordinator attaches logging hooks afterward. Supplied by
-// main so this package stays free of config/provider construction.
-type WorkerFunc func(worktree string) (*agent.Agent, error)
+// can't prompt). writePaths (absolute) confine the worker's write tools to those
+// paths when non-empty (F12). The Coordinator attaches logging hooks afterward.
+// Supplied by main so this package stays free of config/provider construction.
+type WorkerFunc func(worktree string, writePaths []string) (*agent.Agent, error)
 
 // Coordinator owns worker lifecycle and the worktrees they run in.
 type Coordinator struct {
@@ -191,7 +193,7 @@ func New(repoRoot string, make WorkerFunc) *Coordinator {
 // Delegate creates a git worktree on a fresh branch, builds a worker agent
 // rooted there, and runs the task in the background. It returns as soon as the
 // worker is launched.
-func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
+func (c *Coordinator) Delegate(name, task string, paths []string) (*Worker, error) {
 	name = sanitize(name)
 
 	c.mu.Lock()
@@ -202,6 +204,14 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 	dir, err := os.MkdirTemp("", "cubcoder-"+name+"-")
 	if err != nil {
 		return nil, fmt.Errorf("create worktree dir: %w", err)
+	}
+	// A worker's assigned paths (F12) are given relative to its worktree; resolve
+	// them to absolute so the write tools can confine to them.
+	var writePaths []string
+	for _, p := range paths {
+		if p = strings.TrimSpace(p); p != "" {
+			writePaths = append(writePaths, filepath.Join(dir, filepath.FromSlash(p)))
+		}
 	}
 	// Create the worktree on a new branch off the current HEAD. If the friendly
 	// branch name is taken, fall back to a unique one.
@@ -214,7 +224,7 @@ func (c *Coordinator) Delegate(name, task string) (*Worker, error) {
 		}
 	}
 
-	ag, err := c.make(dir)
+	ag, err := c.make(dir, writePaths)
 	if err != nil {
 		c.git("", "worktree", "remove", "--force", dir)
 		os.RemoveAll(dir)

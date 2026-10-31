@@ -70,12 +70,12 @@ func gitInit(t *testing.T) string {
 
 func TestDelegateWaitCommit(t *testing.T) {
 	repo := gitInit(t)
-	make := func(worktree string) (*agent.Agent, error) {
+	make := func(worktree string, _ []string) (*agent.Agent, error) {
 		return agent.New(&fakeProvider{}, tools.NewIn(worktree)), nil
 	}
 	c := orchestrator.New(repo, make)
 
-	w, err := c.Delegate("tester", "write a file")
+	w, err := c.Delegate("tester", "write a file", nil)
 	if err != nil {
 		t.Fatalf("Delegate: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestDelegateWaitCommit(t *testing.T) {
 // goroutine before returning, so reading the captured snapshots here is safe.
 func TestWaitOnProgress(t *testing.T) {
 	repo := gitInit(t)
-	make := func(worktree string) (*agent.Agent, error) {
+	make := func(worktree string, _ []string) (*agent.Agent, error) {
 		return agent.New(&fakeProvider{}, tools.NewIn(worktree)), nil
 	}
 	c := orchestrator.New(repo, make)
@@ -145,7 +145,7 @@ func TestWaitOnProgress(t *testing.T) {
 	var paints [][]orchestrator.Snapshot
 	c.OnProgress = func(s []orchestrator.Snapshot) { paints = append(paints, s) }
 
-	if _, err := c.Delegate("tester", "write a file"); err != nil {
+	if _, err := c.Delegate("tester", "write a file", nil); err != nil {
 		t.Fatalf("Delegate: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -189,11 +189,11 @@ func TestWorkerCannotWriteOutsideWorktree(t *testing.T) {
 	repo := gitInit(t)
 	outside := t.TempDir()
 	target := filepath.Join(outside, "pwned.txt")
-	make := func(worktree string) (*agent.Agent, error) {
+	make := func(worktree string, _ []string) (*agent.Agent, error) {
 		return agent.New(&jailbreakProvider{path: target}, tools.NewIn(worktree)), nil
 	}
 	c := orchestrator.New(repo, make)
-	w, err := c.Delegate("jail", "write outside")
+	w, err := c.Delegate("jail", "write outside", nil)
 	if err != nil {
 		t.Fatalf("Delegate: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestWorkerCannotWriteOutsideWorktree(t *testing.T) {
 
 func TestRestoreWorkers(t *testing.T) {
 	repo := gitInit(t)
-	c := orchestrator.New(repo, func(string) (*agent.Agent, error) {
+	c := orchestrator.New(repo, func(string, []string) (*agent.Agent, error) {
 		t.Fatal("restore must not spawn a new agent")
 		return nil, nil
 	})

@@ -109,6 +109,21 @@ func isSecret(abs string) bool {
 	return false
 }
 
+// confined reports whether abs may be written given a worker's assigned write
+// paths (F12). An empty list means no confinement (the whole jail is writable).
+func confined(abs string, confine []string) bool {
+	if len(confine) == 0 {
+		return true
+	}
+	return within(confine, canonicalPath(abs))
+}
+
+// confineErr is the refusal a write tool returns for a path outside a worker's
+// assigned paths.
+func confineErr(displayPath string) error {
+	return fmt.Errorf("%s is outside this worker's assigned paths and cannot be modified; keep your changes within the paths you were given", displayPath)
+}
+
 // secretErr is the refusal a tool returns for a secret path.
 func secretErr(displayPath string) error {
 	return fmt.Errorf("%s holds cubcoder's own configuration and session data, including API keys, and is off-limits to the agent: it cannot be read or modified", displayPath)
@@ -171,21 +186,28 @@ const (
 // A nil *Guard gates nothing. Worker agents pass nil: they are already jailed
 // to their worktree by a non-empty registry root, which hard-rejects escapes.
 type Guard struct {
-	roots []string // canonical in-bounds directories
-	con   *Console // interactive prompt source; nil => deny outside with a hint
+	roots     []string // canonical in-bounds directories (read + write)
+	readRoots []string // canonical read-only directories (e.g. the skills dir, F11)
+	con       *Console // interactive prompt source; nil => deny outside with a hint
 
 	mu     sync.Mutex
 	grants map[string]access // canonical path or dir -> granted level
 }
 
 // newGuard builds a guard whose in-bounds roots are the given directories,
-// canonicalized (symlinks resolved). con may be nil for a non-interactive
-// lead, in which case out-of-bounds access is denied rather than prompted.
-func newGuard(roots []string, con *Console) *Guard {
+// canonicalized (symlinks resolved). readRoots are additionally readable but not
+// writable (the skills dir). con may be nil for a non-interactive lead, in which
+// case out-of-bounds access is denied rather than prompted.
+func newGuard(roots, readRoots []string, con *Console) *Guard {
 	g := &Guard{con: con, grants: map[string]access{}}
 	for _, r := range roots {
 		if c, err := canonicalRoot(r); err == nil {
 			g.roots = append(g.roots, c)
+		}
+	}
+	for _, r := range readRoots {
+		if c, err := canonicalRoot(r); err == nil {
+			g.readRoots = append(g.readRoots, c)
 		}
 	}
 	return g
@@ -207,6 +229,9 @@ func (g *Guard) authorize(path string, write bool) error {
 	canon := canonicalPath(abs)
 	if g.inside(canon) {
 		return nil
+	}
+	if !write && g.insideReadRoots(canon) {
+		return nil // read-only location (e.g. a skill file), F11
 	}
 	want := readAccess
 	verb := "read"
@@ -237,7 +262,16 @@ func (g *Guard) authorize(path string, write bool) error {
 
 // inside reports whether canon lies within any workspace root.
 func (g *Guard) inside(canon string) bool {
-	for _, r := range g.roots {
+	return within(g.roots, canon)
+}
+
+// insideReadRoots reports whether canon lies within any read-only root.
+func (g *Guard) insideReadRoots(canon string) bool {
+	return within(g.readRoots, canon)
+}
+
+func within(roots []string, canon string) bool {
+	for _, r := range roots {
 		if rel, err := filepath.Rel(r, canon); err == nil && inRoot(rel) {
 			return true
 		}

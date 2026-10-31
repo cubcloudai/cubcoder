@@ -40,7 +40,7 @@ func TestProtectedPathRefusesWrites(t *testing.T) {
 	SetProtectedPaths([]string{"acceptance_test.go"})
 
 	// write_file refuses, and the file is untouched.
-	_, err := writeFile(dir, nil, nil).Run(context.Background(), writeArgs(t, "acceptance_test.go", "tampered"))
+	_, err := writeFile(dir, nil, nil, nil).Run(context.Background(), writeArgs(t, "acceptance_test.go", "tampered"))
 	if err == nil || !strings.Contains(err.Error(), "protected") {
 		t.Fatalf("write_file should refuse a protected path, got: %v", err)
 	}
@@ -50,12 +50,12 @@ func TestProtectedPathRefusesWrites(t *testing.T) {
 
 	// edit_file refuses too.
 	editArgs := `{"path":"acceptance_test.go","search":"original","replace":"tampered"}`
-	if _, err := editFile(dir, nil, nil).Run(context.Background(), editArgs); err == nil || !strings.Contains(err.Error(), "protected") {
+	if _, err := editFile(dir, nil, nil, nil).Run(context.Background(), editArgs); err == nil || !strings.Contains(err.Error(), "protected") {
 		t.Fatalf("edit_file should refuse a protected path, got: %v", err)
 	}
 
 	// An unprotected sibling still writes.
-	if _, err := writeFile(dir, nil, nil).Run(context.Background(), writeArgs(t, "notes.txt", "ok")); err != nil {
+	if _, err := writeFile(dir, nil, nil, nil).Run(context.Background(), writeArgs(t, "notes.txt", "ok")); err != nil {
 		t.Fatalf("unprotected write should succeed: %v", err)
 	}
 }

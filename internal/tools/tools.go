@@ -135,6 +135,7 @@ type Registry struct {
 	order   []string
 	changes *Tracker    // files the write tools have changed this registry's lifetime
 	jobs    *JobManager // background commands (F6)
+	confine []string    // a worker's assigned write paths; empty = whole jail (F12)
 }
 
 // Console connects run_command to the user's terminal so commands that prompt
@@ -231,33 +232,47 @@ func New() *Registry { return NewIn("") }
 // its git worktree. Commands still run with the worktree as cwd but are not
 // themselves path-jailed (the shell can reach anywhere). Use NewInteractive
 // to allow terminal input.
-func NewIn(root string) *Registry { return newRegistry(root, nil, nil) }
+func NewIn(root string) *Registry { return newRegistry(root, nil, nil, nil) }
+
+// NewWorker builds a worker registry jailed to worktree, additionally confining
+// its write tools to writePaths (resolved absolute) when given — so a delegated
+// worker can only change the files it was assigned (F12). Empty writePaths leaves
+// the whole worktree writable, as before. Reads and commands are unaffected.
+func NewWorker(worktree string, writePaths []string) *Registry {
+	var confine []string
+	for _, p := range writePaths {
+		if c, err := canonicalRoot(p); err == nil {
+			confine = append(confine, c)
+		}
+	}
+	return newRegistry(worktree, nil, nil, confine)
+}
 
 // NewInteractive is NewIn with a Console attached, so commands that prompt for
 // input can be answered from the terminal. Used for the lead agent in an
 // interactive session on a tty.
-func NewInteractive(root string, con *Console) *Registry { return newRegistry(root, con, nil) }
+func NewInteractive(root string, con *Console) *Registry { return newRegistry(root, con, nil, nil) }
 
 // NewGuarded builds the lead agent's registry: tools operate on the process
 // working directory (root ""), but a workspace-boundary Guard gates access to
 // paths outside roots, prompting through con (or denying when con is nil, e.g.
 // a one-shot run). Unlike NewIn's hard jail, this lets the lead reach outside
 // the workspace once the user grants it. See Guard.
-func NewGuarded(roots []string, con *Console) *Registry {
-	return newRegistry("", con, newGuard(roots, con))
+func NewGuarded(roots, readRoots []string, con *Console) *Registry {
+	return newRegistry("", con, newGuard(roots, readRoots, con), nil)
 }
 
-func newRegistry(root string, con *Console, g *Guard) *Registry {
-	r := &Registry{tools: map[string]*Tool{}, changes: newTracker(), jobs: newJobManager(root)}
+func newRegistry(root string, con *Console, g *Guard, confine []string) *Registry {
+	r := &Registry{tools: map[string]*Tool{}, changes: newTracker(), jobs: newJobManager(root), confine: confine}
 	r.register(readFile(root, g))
 	r.register(listDir(root, g))
 	r.register(searchCode(root, g))
 	r.register(gitDiff(root, g))
 	r.register(webSearch())
 	r.register(fetchURL())
-	r.register(writeFile(root, g, r.changes))
-	r.register(applyPatch(root, g, r.changes))
-	r.register(editFile(root, g, r.changes))
+	r.register(writeFile(root, g, r.changes, confine))
+	r.register(applyPatch(root, g, r.changes, confine))
+	r.register(editFile(root, g, r.changes, confine))
 	r.register(runCommand(root, con, r.jobs))
 	r.register(askUser(con))
 	return r
@@ -838,7 +853,7 @@ func fetchURL() *Tool {
 
 // ---- write_file ----
 
-func writeFile(root string, g *Guard, tr *Tracker) *Tool {
+func writeFile(root string, g *Guard, tr *Tracker, confine []string) *Tool {
 	return &Tool{
 		Name:        "write_file",
 		Description: "Create or overwrite a file. Creates parent directories as needed.",
@@ -865,6 +880,9 @@ func writeFile(root string, g *Guard, tr *Tracker) *Tool {
 			if isProtected(path) {
 				return "", protectedErr(a.Path)
 			}
+			if !confined(path, confine) {
+				return "", confineErr(a.Path)
+			}
 			if err := g.authorize(path, true); err != nil {
 				return "", err
 			}
@@ -882,7 +900,7 @@ func writeFile(root string, g *Guard, tr *Tracker) *Tool {
 
 // ---- edit_file (unique search/replace) ----
 
-func editFile(root string, g *Guard, tr *Tracker) *Tool {
+func editFile(root string, g *Guard, tr *Tracker, confine []string) *Tool {
 	return &Tool{
 		Name:        "edit_file",
 		Description: "Replace a snippet in a file. Prefer apply_patch for multi-hunk or multi-file edits. Matching is unique by default and tolerates whitespace, indent, and read_file line-number prefixes. When the search text matches more than one place, add context to make it unique, pass line=<n> to pick the match starting on that line, or set replace_all=true to replace every match.",
@@ -914,6 +932,9 @@ func editFile(root string, g *Guard, tr *Tracker) *Tool {
 			}
 			if isProtected(path) {
 				return "", protectedErr(a.Path)
+			}
+			if !confined(path, confine) {
+				return "", confineErr(a.Path)
 			}
 			if err := g.authorize(path, true); err != nil {
 				return "", err

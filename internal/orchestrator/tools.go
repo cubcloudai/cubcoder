@@ -33,18 +33,26 @@ func delegateTool(c *Coordinator) *tools.Tool {
 			"properties": map[string]any{
 				"name": strProp("short, distinct, filesystem-safe name for the worker and its branch (e.g. \"frontend\", \"db\")"),
 				"task": strProp("the full subtask for the worker, written as a self-contained instruction. The worker only sees this text."),
+				"paths": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "optional: directories/files (relative to the repo) this worker may modify; its writes outside them are refused. Give disjoint paths to different workers so their work merges cleanly.",
+				},
 			},
 			"required": []string{"name", "task"},
 		},
 		Run: func(_ context.Context, args string) (string, error) {
-			var a struct{ Name, Task string }
+			var a struct {
+				Name, Task string
+				Paths      []string
+			}
 			if err := json.Unmarshal([]byte(args), &a); err != nil {
 				return "", err
 			}
 			if strings.TrimSpace(a.Task) == "" {
 				return "", fmt.Errorf("task is required")
 			}
-			w, err := c.Delegate(a.Name, a.Task)
+			w, err := c.Delegate(a.Name, a.Task, a.Paths)
 			if err != nil {
 				return "", err
 			}

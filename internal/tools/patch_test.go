@@ -94,7 +94,7 @@ func TestApplyPatchUpdateAddDelete(t *testing.T) {
 		"*** End Patch",
 	}, "\n")
 
-	tool := applyPatch(dir, nil, nil)
+	tool := applyPatch(dir, nil, nil, nil)
 	out, err := tool.Run(context.Background(), marshalPatch(t, patch))
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestApplyPatchFuzzyIndent(t *testing.T) {
 		"+return 2",
 		" }",
 	}, "\n")
-	if _, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
+	if _, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(filepath.Join(dir, "f.go"))
@@ -152,7 +152,7 @@ func TestApplyPatchTwoHunksSeparatedByBlank(t *testing.T) {
 		"-c = 3",
 		"+c = 30",
 	}, "\n")
-	if _, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
+	if _, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(filepath.Join(dir, "t.go"))
@@ -174,7 +174,7 @@ func TestApplyPatchUnifiedDiff(t *testing.T) {
 		"-y = 2",
 		"+y = 3",
 	}, "\n")
-	if _, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
+	if _, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(filepath.Join(dir, "u.go"))
@@ -198,7 +198,7 @@ func TestApplyPatchAtomic(t *testing.T) {
 		"-nope",
 		"+yes",
 	}, "\n")
-	_, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch))
+	_, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch))
 	if err == nil {
 		t.Fatal("expected error for missing file")
 	}
@@ -215,7 +215,7 @@ func TestApplyPatchJail(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch := "*** Update File: " + outside + "\n@@\n-classified\n+pwned\n"
-	_, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch))
+	_, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch))
 	if err == nil || !strings.Contains(err.Error(), "outside") {
 		t.Fatalf("want jail error, got %v", err)
 	}
@@ -236,7 +236,7 @@ func TestApplyPatchAlreadyApplied(t *testing.T) {
 		"-func A() { return 1 }",
 		"+func A() { return 2 }",
 	}, "\n")
-	_, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch))
+	_, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch))
 	if err == nil || !strings.Contains(err.Error(), "already applied") {
 		t.Fatalf("want already-applied, got %v", err)
 	}
@@ -248,7 +248,7 @@ func TestApplyPatchFencesAndLineNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch := "```\n*** Update File: n.go\n@@\n-     3\tfunc N() { return 1 }\n+     3\tfunc N() { return 2 }\n```"
-	if _, err := applyPatch(dir, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
+	if _, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), marshalPatch(t, patch)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(filepath.Join(dir, "n.go"))
@@ -263,7 +263,7 @@ func TestEditFileReplaceAllAndFuzzy(t *testing.T) {
 	if err := os.WriteFile(p, []byte("foo\nfoo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tool := editFile(dir, nil, nil)
+	tool := editFile(dir, nil, nil, nil)
 	_, err := tool.Run(context.Background(), `{"path":"e.go","search":"foo","replace":"bar"}`)
 	if err == nil || !strings.Contains(err.Error(), "replace_all") {
 		t.Fatalf("want unique error mentioning replace_all, got %v", err)
@@ -324,7 +324,7 @@ func TestApplyPatchDeleteOnlyHunk(t *testing.T) {
 	}
 	patch := "*** Begin Patch\n*** Update File: f.txt\n@@\n-foo\n*** End Patch\n"
 	args, _ := json.Marshal(map[string]string{"patch": patch})
-	if _, err := applyPatch(dir, nil, nil).Run(context.Background(), string(args)); err != nil {
+	if _, err := applyPatch(dir, nil, nil, nil).Run(context.Background(), string(args)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(path)

@@ -78,10 +78,10 @@ func TestWriteToolsFeedTracker(t *testing.T) {
 	dir := t.TempDir()
 	tr := newTracker()
 
-	if _, err := writeFile(dir, nil, tr).Run(context.Background(), writeArgs(t, "pkg/api_test.go", "package pkg")); err != nil {
+	if _, err := writeFile(dir, nil, tr, nil).Run(context.Background(), writeArgs(t, "pkg/api_test.go", "package pkg")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeFile(dir, nil, tr).Run(context.Background(), writeArgs(t, "pkg/api.go", "package pkg")); err != nil {
+	if _, err := writeFile(dir, nil, tr, nil).Run(context.Background(), writeArgs(t, "pkg/api.go", "package pkg")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("hi"), 0o644); err != nil {

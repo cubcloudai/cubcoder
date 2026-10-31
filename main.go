@@ -323,17 +323,19 @@ flags:
 		checkpoint.PruneRefs(cwd, 14*24*time.Hour)
 	}
 
-	// An agents.md in the working directory carries repo-specific instructions.
-	// It rides the system prompt so it survives /reset and compaction. Workers
-	// load it from their own worktree: a tracked agents.md is checked out there.
-	agentsName, agentsBlock := agent.ProjectInstructions(cwd)
-	makeWorker := func(worktree string) (*agent.Agent, error) {
+	// AGENTS.md guidance from the user level and the whole repo tree down to cwd
+	// rides the system prompt, so it survives /reset and compaction (F11). Workers
+	// collect it from their own worktree (a tracked AGENTS.md is checked out there)
+	// plus the user-level file.
+	agentsSources, agentsBlock := agent.ProjectInstructionsTree(cwd)
+	skillsBlock, skillsDir := agent.SkillsBlock() // native skills for the lead (F11)
+	makeWorker := func(worktree string, writePaths []string) (*agent.Agent, error) {
 		wp, err := buildProvider(cfg, cfg.Model)
 		if err != nil {
 			return nil, err
 		}
-		_, wBlock := agent.ProjectInstructions(worktree)
-		w := agent.NewWithSystem(wp, tools.NewIn(worktree), agent.SystemPrompt+wBlock+envBlock(worktree))
+		_, wBlock := agent.ProjectInstructionsTree(worktree)
+		w := agent.NewWithSystem(wp, tools.NewWorker(worktree, writePaths), agent.SystemPrompt+wBlock+envBlock(worktree))
 		if cfg.MaxIters > 0 {
 			w.MaxIters = cfg.MaxIters
 		}
@@ -361,18 +363,24 @@ flags:
 	}
 	workspace = append(workspace, allowPaths...)
 
+	// The skills dir is read-only reachable so the model can read a SKILL.md it
+	// matches, without it being writable (F11).
+	var readRoots []string
+	if skillsBlock != "" && skillsDir != "" {
+		readRoots = []string{skillsDir}
+	}
 	var leadTools *tools.Registry
 	var con *tools.Console // non-nil only for the interactive lead session
 	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
 		con = &tools.Console{Out: os.Stdout}
-		leadTools = tools.NewGuarded(workspace, con)
+		leadTools = tools.NewGuarded(workspace, readRoots, con)
 	} else {
-		leadTools = tools.NewGuarded(workspace, nil)
+		leadTools = tools.NewGuarded(workspace, readRoots, nil)
 	}
 	for _, t := range orchestrator.Tools(coord) {
 		leadTools.Register(t)
 	}
-	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agent.GuardrailRules+agentsBlock+envBlock(cwd))
+	ag := agent.NewWithSystem(p, leadTools, orchestrator.LeadSystemPrompt+agent.GuardrailRules+agentsBlock+skillsBlock+envBlock(cwd))
 	if cfg.MaxIters > 0 {
 		ag.MaxIters = cfg.MaxIters
 	}
@@ -523,8 +531,8 @@ flags:
 	} else {
 		fmt.Printf("%scubcoder %s%s  %s%s (%s)%s\n", cyan, version, reset, dim, p.Name(), cfg.BaseURL, reset)
 	}
-	if agentsName != "" && !outputJSON {
-		fmt.Printf("%sproject instructions loaded from %s%s\n", dim, agentsName, reset)
+	if len(agentsSources) > 0 && !outputJSON {
+		fmt.Printf("%sproject instructions loaded from %s%s\n", dim, strings.Join(agentsSources, ", "), reset)
 	}
 	if !outputJSON {
 		preflight(p)
