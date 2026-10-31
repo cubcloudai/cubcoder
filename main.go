@@ -28,6 +28,7 @@ import (
 	"cubcoder/internal/checkpoint"
 	"cubcoder/internal/config"
 	"cubcoder/internal/hooks"
+	"cubcoder/internal/mcp"
 	"cubcoder/internal/notify"
 	"cubcoder/internal/orchestrator"
 	"cubcoder/internal/provider"
@@ -396,6 +397,30 @@ flags:
 	ag.OnActivity = limits.activity
 	if limits.lim.enabled() {
 		go limits.watch()
+	}
+
+	// MCP servers (F14): spawn each configured stdio server and add its tools to
+	// the lead's tool list. A server that fails to start is warned and skipped.
+	if fc, err := config.LoadFile(); err == nil {
+		for name, sc := range fc.MCPServers {
+			cl, err := mcp.Start(name, sc)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%swarning: mcp %s: %v%s\n", yellow, name, err, reset)
+				continue
+			}
+			mcpClients = append(mcpClients, cl)
+			mtools, err := cl.Tools(context.Background())
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%swarning: mcp %s: %v%s\n", yellow, name, err, reset)
+				continue
+			}
+			for _, t := range mtools {
+				leadTools.Register(t)
+			}
+			if !outputJSON {
+				fmt.Printf("%smcp %s: %d tool(s)%s\n", dim, name, len(mtools), reset)
+			}
+		}
 	}
 	ag.Spinner = &spinner{
 		enabled: isTerminal(os.Stdout),
@@ -1813,6 +1838,9 @@ var usageIn, usageOut, usageCached int
 // leadJobs is the lead agent's background-job manager (F6); killed on exit.
 var leadJobs *tools.JobManager
 
+// mcpClients are the running MCP servers (F14); closed on exit.
+var mcpClients []*mcp.Client
+
 // limits enforces whole-run time/token/idle limits (F9), nil when none are set.
 var limits *limiter
 
@@ -1961,6 +1989,9 @@ func endSession() {
 	events.Emit(hooks.SessionEnd, "", nil)
 	events.Close()
 	leadJobs.KillAll()
+	for _, c := range mcpClients { // F14: stop MCP servers
+		c.Close()
+	}
 }
 
 // reportEditedTests surfaces any test files changed this turn, so a locked test

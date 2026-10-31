@@ -118,6 +118,10 @@ type FileConfig struct {
 	// Notify configures built-in desktop notifications (F3).
 	Notify *NotifyConfig `json:"notify,omitempty"`
 
+	// MCPServers are stdio MCP servers to spawn; their tools join the tool list
+	// (F14). Keyed by a short name used to namespace the tools.
+	MCPServers map[string]MCPServer `json:"mcp_servers,omitempty"`
+
 	// Profiles are named backend presets the user switches between without
 	// re-entering each value (/profile in the REPL, -profile at launch).
 	Profiles map[string]Profile `json:"profiles,omitempty"`
@@ -138,6 +142,14 @@ type HookEntry struct {
 	Command string `json:"command"`
 	Timeout int    `json:"timeout,omitempty"`
 	Fail    string `json:"fail,omitempty"`
+}
+
+// MCPServer is one stdio MCP server cubcoder spawns (F14): the command to run,
+// its arguments, and extra environment variables.
+type MCPServer struct {
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
 }
 
 // Profile is a saved backend: the endpoint, model, and key(s) that together
