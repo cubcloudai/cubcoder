@@ -2030,8 +2030,18 @@ func asQuestion(err error) *tools.AskUserError {
 }
 
 func snapshotTurn(sess *session.Session, cwd, prompt string, ag *agent.Agent) {
-	if sess == nil || !checkpoint.IsRepo(cwd) {
+	if sess == nil || !checkpoint.CanCheckpoint(cwd) {
 		return
+	}
+	// For a non-repo folder, cubcoder shadow-snapshots so /undo still works (F13),
+	// but never a bare $HOME or filesystem root — too large and not an edit target.
+	if !checkpoint.IsRepo(cwd) {
+		if home, err := os.UserHomeDir(); err == nil && sameDir(cwd, home) {
+			return
+		}
+		if filepath.Dir(cwd) == cwd {
+			return
+		}
 	}
 	n := sess.NextCheckpointN()
 	snap, err := checkpoint.Take(cwd, checkpoint.Ref(sess.ID, n), "cubcoder checkpoint")

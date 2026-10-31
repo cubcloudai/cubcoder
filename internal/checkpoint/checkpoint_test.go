@@ -125,10 +125,38 @@ func TestTakeRestoreDeletedFile(t *testing.T) {
 	}
 }
 
-func TestTakeNotRepo(t *testing.T) {
-	_, err := Take(t.TempDir(), Ref("s", 1), "x")
-	if err != ErrNotRepo {
-		t.Fatalf("err = %v, want ErrNotRepo", err)
+// A plain (non-git) directory is checkpointed into a shadow repo so /undo works
+// there too (F13): a snapshot, then an edit and a new file, then Restore brings
+// the file back and drops the file created after the snapshot.
+func TestShadowCheckpointNonRepo(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	t.Setenv("HOME", t.TempDir()) // isolate ~/.cubcoder/checkpoints
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := Take(dir, Ref("s", 1), "cp1")
+	if err != nil {
+		t.Fatalf("shadow Take: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Restore(dir, snap.Head, snap.Commit); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(b) != "original" {
+		t.Errorf("a.txt not restored: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b.txt")); !os.IsNotExist(err) {
+		t.Error("b.txt created after the snapshot should be removed on restore")
 	}
 }
 

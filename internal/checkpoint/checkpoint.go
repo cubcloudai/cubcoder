@@ -6,6 +6,8 @@ package checkpoint
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -56,20 +58,96 @@ func Toplevel(dir string) (string, error) {
 	return top, nil
 }
 
+// CanCheckpoint reports whether dir can be snapshotted — either it is a git
+// worktree, or it is a plain existing directory we can shadow (F13).
+func CanCheckpoint(dir string) bool {
+	if IsRepo(dir) {
+		return true
+	}
+	fi, err := os.Stat(dir)
+	return err == nil && fi.IsDir()
+}
+
+// repoContext resolves how to run git for dir: for a real worktree it returns
+// the toplevel and no extra env; for a plain directory it returns a private
+// shadow repo (GIT_DIR under ~/.cubcoder/checkpoints, work-tree = dir) so /undo
+// works outside git too (F13). baseEnv must be passed to every git call.
+func repoContext(dir string) (top string, baseEnv []string, err error) {
+	if t, err := Toplevel(dir); err == nil {
+		return t, nil, nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	gitDir, err := ensureShadow(abs)
+	if err != nil {
+		return "", nil, err
+	}
+	return abs, []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + abs}, nil
+}
+
+// shadowHeavyExcludes keeps a shadow snapshot sane in a plain directory that has
+// no .gitignore: heavy build/cache/vendor trees are skipped.
+const shadowHeavyExcludes = `node_modules/
+.venv/
+venv/
+__pycache__/
+target/
+build/
+dist/
+.cache/
+.next/
+.gradle/
+vendor/
+*.log
+`
+
+// ensureShadow returns (creating if needed) the shadow GIT_DIR for abs, with a
+// baseline empty commit so HEAD exists and a default exclude for heavy trees.
+func ensureShadow(abs string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	gitDir := filepath.Join(home, ".cubcoder", "checkpoints", hashPath(abs))
+	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + abs}
+	if _, err := git(abs, env, "rev-parse", "--verify", "HEAD"); err == nil {
+		return gitDir, nil // already initialized
+	}
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		return "", err
+	}
+	if _, err := git(abs, env, "init", "-q"); err != nil {
+		return "", fmt.Errorf("shadow init: %w", err)
+	}
+	_ = os.WriteFile(filepath.Join(gitDir, "info", "exclude"), []byte(shadowHeavyExcludes), 0o644)
+	// A root commit of the empty index gives HEAD a baseline to parent on.
+	if _, err := git(abs, env, "commit", "--allow-empty", "-m", "cubcoder baseline"); err != nil {
+		return "", fmt.Errorf("shadow baseline: %w", err)
+	}
+	return gitDir, nil
+}
+
+func hashPath(abs string) string {
+	sum := sha256.Sum256([]byte(abs))
+	return hex.EncodeToString(sum[:8])
+}
+
 // Take writes a snapshot of dir's worktree (tracked + untracked, gitignored
 // files skipped) and stores it at ref. The user's index and worktree are left
-// as they were.
+// as they were. Outside a git repo it snapshots into a shadow repo (F13).
 func Take(dir, ref, message string) (Snap, error) {
-	top, err := Toplevel(dir)
+	top, baseEnv, err := repoContext(dir)
 	if err != nil {
 		return Snap{}, err
 	}
-	head, err := git(top, nil, "rev-parse", "HEAD")
+	head, err := git(top, baseEnv, "rev-parse", "HEAD")
 	if err != nil {
 		return Snap{}, ErrNotRepo
 	}
 	head = strings.TrimSpace(head)
-	branch, _ := git(top, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	branch, _ := git(top, baseEnv, "rev-parse", "--abbrev-ref", "HEAD")
 	branch = strings.TrimSpace(branch)
 
 	tmp, err := os.CreateTemp("", "cubcoder-idx-")
@@ -81,7 +159,7 @@ func Take(dir, ref, message string) (Snap, error) {
 	os.Remove(idx) // git writes a real index; an empty file is not one
 	defer os.Remove(idx)
 
-	idxEnv := []string{"GIT_INDEX_FILE=" + idx}
+	idxEnv := append(append([]string{}, baseEnv...), "GIT_INDEX_FILE="+idx)
 	if _, err := git(top, idxEnv, "read-tree", "HEAD"); err != nil {
 		return Snap{}, fmt.Errorf("read-tree: %w", err)
 	}
@@ -101,7 +179,7 @@ func Take(dir, ref, message string) (Snap, error) {
 		return Snap{}, fmt.Errorf("commit-tree: %w", err)
 	}
 	commit = strings.TrimSpace(commit)
-	if _, err := git(top, nil, "update-ref", ref, commit); err != nil {
+	if _, err := git(top, baseEnv, "update-ref", ref, commit); err != nil {
 		return Snap{}, fmt.Errorf("update-ref: %w", err)
 	}
 	return Snap{Head: head, Commit: commit, Branch: branch, Repo: top}, nil
@@ -112,33 +190,33 @@ func Take(dir, ref, message string) (Snap, error) {
 // files created after the snapshot are removed. Gitignored files are left
 // alone. Refuses if a merge is in progress.
 func Restore(dir, head, commit string) error {
-	top, err := Toplevel(dir)
+	top, baseEnv, err := repoContext(dir)
 	if err != nil {
 		return err
 	}
-	if _, err := git(top, nil, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+	if _, err := git(top, baseEnv, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
 		return fmt.Errorf("a merge is in progress; finish or abort it before restoring")
 	}
-	if _, err := git(top, nil, "cat-file", "-e", head+"^{commit}"); err != nil {
+	if _, err := git(top, baseEnv, "cat-file", "-e", head+"^{commit}"); err != nil {
 		return fmt.Errorf("checkpoint HEAD %s is missing from git", short(head))
 	}
-	if _, err := git(top, nil, "cat-file", "-e", commit+"^{commit}"); err != nil {
+	if _, err := git(top, baseEnv, "cat-file", "-e", commit+"^{commit}"); err != nil {
 		return fmt.Errorf("checkpoint snapshot %s is missing from git (gc?)", short(commit))
 	}
 
-	if _, err := git(top, nil, "reset", "--hard", "-q", head); err != nil {
+	if _, err := git(top, baseEnv, "reset", "--hard", "-q", head); err != nil {
 		return fmt.Errorf("git reset --hard: %w", err)
 	}
 	// read-tree --reset -u matches the worktree to the snapshot, including
 	// deletions and an empty tree (checkout <commit> -- . fails on those).
-	if _, err := git(top, nil, "read-tree", "--reset", "-u", commit); err != nil {
+	if _, err := git(top, baseEnv, "read-tree", "--reset", "-u", commit); err != nil {
 		return fmt.Errorf("git read-tree snapshot: %w", err)
 	}
-	if _, err := git(top, nil, "reset", "-q", head); err != nil {
+	if _, err := git(top, baseEnv, "reset", "-q", head); err != nil {
 		return fmt.Errorf("git reset: %w", err)
 	}
 
-	keepList, err := listed(top, "ls-tree", "-r", "--name-only", commit)
+	keepList, err := listed(top, baseEnv, "ls-tree", "-r", "--name-only", commit)
 	if err != nil {
 		return err
 	}
@@ -146,7 +224,7 @@ func Restore(dir, head, commit string) error {
 	for _, f := range keepList {
 		keep[f] = true
 	}
-	untracked, err := listed(top, "ls-files", "-o", "--exclude-standard")
+	untracked, err := listed(top, baseEnv, "ls-files", "-o", "--exclude-standard")
 	if err != nil {
 		return err
 	}
@@ -160,11 +238,11 @@ func Restore(dir, head, commit string) error {
 
 // ListRefs returns every checkpoint ref in the repo, newest commit first.
 func ListRefs(dir string) []string {
-	top, err := Toplevel(dir)
+	top, baseEnv, err := repoContext(dir)
 	if err != nil {
 		return nil
 	}
-	out, err := git(top, nil, "for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/cubcoder/cp")
+	out, err := git(top, baseEnv, "for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/cubcoder/cp")
 	if err != nil {
 		return nil
 	}
@@ -212,17 +290,18 @@ func PruneRefs(dir string, maxAge time.Duration) []string {
 	return removed
 }
 
-// DeleteRef drops a checkpoint ref. Missing refs are ignored.
+// DeleteRef drops a checkpoint ref. Missing refs are ignored. It uses the same
+// context Take did, so it also prunes refs in a shadow repo (F13).
 func DeleteRef(dir, ref string) {
-	top, err := Toplevel(dir)
+	top, baseEnv, err := repoContext(dir)
 	if err != nil {
 		return
 	}
-	_, _ = git(top, nil, "update-ref", "-d", ref)
+	_, _ = git(top, baseEnv, "update-ref", "-d", ref)
 }
 
-func listed(dir string, args ...string) ([]string, error) {
-	out, err := git(dir, nil, args...)
+func listed(dir string, env []string, args ...string) ([]string, error) {
+	out, err := git(dir, env, args...)
 	if err != nil {
 		return nil, err
 	}
