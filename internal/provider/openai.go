@@ -38,21 +38,27 @@ type OpenAI struct {
 // Sampling holds optional overrides for the generation sampling params. A nil
 // field means "use the mode default".
 type Sampling struct {
-	Temperature     *float64
-	TopP            *float64
-	TopK            *int
-	PresencePenalty *float64
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	PresencePenalty   *float64
+	RepetitionPenalty *float64
 }
 
 // resolveSampling returns the sampling params to send: the model-card defaults
 // for the active thinking mode (CC-26), with any configured override applied.
-func (o *OpenAI) resolveSampling() (temperature, topP float64, topK int, presencePenalty float64) {
+// repetitionPenalty guards against the endless-reasoning loops Qwen falls into
+// in thinking mode when presence_penalty is 0 (the coding preset): 1.0 is no
+// penalty, a little above it (1.05) breaks the loop without the intelligence
+// hit a larger presence_penalty causes.
+func (o *OpenAI) resolveSampling() (temperature, topP float64, topK int, presencePenalty, repetitionPenalty float64) {
 	if o.DisableThinking {
-		// Card: no-thinking.
-		temperature, topP, topK, presencePenalty = 0.7, 0.80, 20, 1.5
+		// Card: no-thinking. presence_penalty 1.5 already curbs repetition.
+		temperature, topP, topK, presencePenalty, repetitionPenalty = 0.7, 0.80, 20, 1.5, 1.0
 	} else {
-		// Card: thinking, coding.
-		temperature, topP, topK, presencePenalty = 0.6, 0.95, 20, 0.0
+		// Card: thinking, coding. presence_penalty 0 is loop-prone, so a light
+		// repetition_penalty stands in for it without shortening the reasoning.
+		temperature, topP, topK, presencePenalty, repetitionPenalty = 0.6, 0.95, 20, 0.0, 1.05
 	}
 	if o.Sampling.Temperature != nil {
 		temperature = *o.Sampling.Temperature
@@ -65,6 +71,9 @@ func (o *OpenAI) resolveSampling() (temperature, topP float64, topK int, presenc
 	}
 	if o.Sampling.PresencePenalty != nil {
 		presencePenalty = *o.Sampling.PresencePenalty
+	}
+	if o.Sampling.RepetitionPenalty != nil {
+		repetitionPenalty = *o.Sampling.RepetitionPenalty
 	}
 	return
 }
@@ -214,12 +223,14 @@ type oaiRequest struct {
 	ToolChoice string       `json:"tool_choice,omitempty"`
 	MaxTokens  int          `json:"max_tokens,omitempty"`
 	Stream     bool         `json:"stream"`
-	// Sampling params (CC-26). top_k is non-standard OpenAI but passed through by
-	// vLLM/LiteLLM. Pointers so a deliberate 0 (e.g. presence_penalty) is sent.
-	Temperature     *float64 `json:"temperature,omitempty"`
-	TopP            *float64 `json:"top_p,omitempty"`
-	TopK            *int     `json:"top_k,omitempty"`
-	PresencePenalty *float64 `json:"presence_penalty,omitempty"`
+	// Sampling params (CC-26). top_k and repetition_penalty are non-standard
+	// OpenAI but passed through by vLLM/LiteLLM. Pointers so a deliberate 0 (e.g.
+	// presence_penalty) is sent.
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	TopK              *int     `json:"top_k,omitempty"`
+	PresencePenalty   *float64 `json:"presence_penalty,omitempty"`
+	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
 	// ChatTemplateKwargs passes model-template switches through vLLM/LiteLLM —
 	// notably {"enable_thinking": false} to suppress Qwen's reasoning. Omitted
 	// when empty so servers that don't understand it are unaffected.
@@ -283,8 +294,9 @@ func (o *OpenAI) Chat(ctx context.Context, messages []Message, tools []ToolSchem
 		req.ChatTemplateKwargs = kw
 	}
 	// Mode-appropriate sampling params (CC-26).
-	temp, topP, topK, presPen := o.resolveSampling()
+	temp, topP, topK, presPen, repPen := o.resolveSampling()
 	req.Temperature, req.TopP, req.TopK, req.PresencePenalty = &temp, &topP, &topK, &presPen
+	req.RepetitionPenalty = &repPen
 
 	// The current request is everything after the last user message; only its
 	// assistant turns carry reasoning back, so prior turns' thinking does not

@@ -43,10 +43,11 @@ type Config struct {
 	PreserveThinking bool
 
 	// Sampling overrides (CC-26). Nil leaves the per-mode model-card default.
-	Temperature     *float64
-	TopP            *float64
-	TopK            *int
-	PresencePenalty *float64
+	Temperature       *float64
+	TopP              *float64
+	TopK              *int
+	PresencePenalty   *float64
+	RepetitionPenalty *float64
 
 	// Notify configures built-in desktop notifications (F3).
 	Notify NotifyConfig
@@ -105,10 +106,11 @@ type FileConfig struct {
 	PreserveThinking bool `json:"preserve_thinking,omitempty"`
 
 	// Sampling overrides (CC-26); nil uses the per-mode model-card default.
-	Temperature     *float64 `json:"temperature,omitempty"`
-	TopP            *float64 `json:"top_p,omitempty"`
-	TopK            *int     `json:"top_k,omitempty"`
-	PresencePenalty *float64 `json:"presence_penalty,omitempty"`
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	TopK              *int     `json:"top_k,omitempty"`
+	PresencePenalty   *float64 `json:"presence_penalty,omitempty"`
+	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
 
 	// Hooks maps a lifecycle event name (pre_tool, post_tool, turn_end, …) to the
 	// commands fired on it (F1). Round-tripped here so `config set` never drops
@@ -256,7 +258,7 @@ func (fc *FileConfig) SetField(name, value string) error {
 			return fmt.Errorf("preserve_thinking must be a boolean (true/false): %w", err)
 		}
 		fc.PreserveThinking = b
-	case "temperature", "top_p", "presence_penalty":
+	case "temperature", "top_p", "presence_penalty", "repetition_penalty":
 		f, err := strconv.ParseFloat(value, 64)
 		if err != nil {
 			return fmt.Errorf("%s must be a number: %w", name, err)
@@ -268,6 +270,8 @@ func (fc *FileConfig) SetField(name, value string) error {
 			fc.TopP = &f
 		case "presence_penalty":
 			fc.PresencePenalty = &f
+		case "repetition_penalty":
+			fc.RepetitionPenalty = &f
 		}
 	case "top_k":
 		n, err := strconv.Atoi(value)
@@ -291,7 +295,7 @@ func (fc *FileConfig) SetField(name, value string) error {
 			fc.CommandTimeout = n
 		}
 	default:
-		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, worker_commit_author, no_thinking, preserve_thinking, temperature, top_p, top_k, presence_penalty, max_tokens, context_limit, max_iters, command_timeout)", name)
+		return fmt.Errorf("unknown field %q (api_key, model, base_url, anthropic_api_key, anthropic_base_url, search_url, worker_commit_author, no_thinking, preserve_thinking, temperature, top_p, top_k, presence_penalty, repetition_penalty, max_tokens, context_limit, max_iters, command_timeout)", name)
 	}
 	return nil
 }
@@ -331,6 +335,7 @@ func Load(baseURL, apiKey, model, anthropicKey, profile string, maxTokens, conte
 		TopP:               firstFloatPtr(envFloatPtr("CUBCODER_TOP_P"), fc.TopP),
 		TopK:               firstIntPtr(envIntPtr("CUBCODER_TOP_K"), fc.TopK),
 		PresencePenalty:    firstFloatPtr(envFloatPtr("CUBCODER_PRESENCE_PENALTY"), fc.PresencePenalty),
+		RepetitionPenalty:  firstFloatPtr(envFloatPtr("CUBCODER_REPETITION_PENALTY"), fc.RepetitionPenalty),
 		Notify:             notifyFrom(fc.Notify),
 	}
 }

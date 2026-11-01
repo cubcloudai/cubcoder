@@ -1529,10 +1529,11 @@ func buildProvider(cfg config.Config, model string) (provider.Provider, error) {
 	o.DisableThinking = cfg.NoThinking
 	o.PreserveThinking = cfg.PreserveThinking // CC-25
 	o.Sampling = provider.Sampling{           // CC-26
-		Temperature:     cfg.Temperature,
-		TopP:            cfg.TopP,
-		TopK:            cfg.TopK,
-		PresencePenalty: cfg.PresencePenalty,
+		Temperature:       cfg.Temperature,
+		TopP:              cfg.TopP,
+		TopK:              cfg.TopK,
+		PresencePenalty:   cfg.PresencePenalty,
+		RepetitionPenalty: cfg.RepetitionPenalty,
 	}
 	return o, nil
 }

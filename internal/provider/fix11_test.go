@@ -47,18 +47,30 @@ func TestSamplingParamsSent(t *testing.T) {
 	if _, ok := body["presence_penalty"]; !ok {
 		t.Fatal("presence_penalty (0) must still be sent")
 	}
+	// A light repetition_penalty stands in for the 0 presence_penalty to break
+	// Qwen's endless-reasoning loops in thinking mode (CC-27).
+	if body["repetition_penalty"] != 1.05 {
+		t.Fatalf("thinking-mode repetition_penalty wrong: %v", body["repetition_penalty"])
+	}
 
 	// No-thinking: the other card row.
 	body = captureBody(t, func(o *OpenAI) { o.DisableThinking = true }, []Message{{Role: "user", Content: "hi"}})
 	if body["temperature"] != 0.7 || body["top_p"] != 0.80 || body["presence_penalty"] != 1.5 {
 		t.Fatalf("no-thinking defaults wrong: temp=%v top_p=%v presence=%v", body["temperature"], body["top_p"], body["presence_penalty"])
 	}
+	if body["repetition_penalty"] != 1.0 {
+		t.Fatalf("no-thinking repetition_penalty wrong: %v", body["repetition_penalty"])
+	}
 
 	// Override wins.
 	temp := 0.1
-	body = captureBody(t, func(o *OpenAI) { o.Sampling.Temperature = &temp }, []Message{{Role: "user", Content: "hi"}})
+	rep := 1.2
+	body = captureBody(t, func(o *OpenAI) { o.Sampling.Temperature = &temp; o.Sampling.RepetitionPenalty = &rep }, []Message{{Role: "user", Content: "hi"}})
 	if body["temperature"] != 0.1 {
 		t.Fatalf("override not applied: temp=%v", body["temperature"])
+	}
+	if body["repetition_penalty"] != 1.2 {
+		t.Fatalf("repetition_penalty override not applied: %v", body["repetition_penalty"])
 	}
 }
 
