@@ -428,12 +428,26 @@ flags:
 	}
 	stdin := &lineReader{in: bufio.NewReader(os.Stdin), history: loadHistory()}
 
+	// takeTerminal hands the terminal to a prompt reached from inside a running
+	// tool. It pauses the Esc watcher (returning the stashed type-ahead to inject)
+	// AND stops the live "running …" spinner, whose 100ms \r redraw would
+	// otherwise overwrite the prompt line and make it look like a hang. The
+	// per-call Confirm prompt does not need this: it runs before the tool's
+	// spinner starts. These do (AskAccess, AskChoice, the sudo-password Ask,
+	// SuspendInput), because they fire mid-tool.Run with the spinner up.
+	takeTerminal := func() []byte {
+		if ag.Spinner != nil {
+			ag.Spinner.Stop() // restarted by the agent's next spin(); fine to leave off
+		}
+		return activeEsc.Pause()
+	}
+
 	// Let interactive commands ask the user a yes/no question through the
 	// REPL's reader — used to offer remembering a typed sudo password for the
 	// session (see the sudo watch in internal/tools).
 	if con != nil {
 		con.Ask = func(q string) bool {
-			stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
+			stdin.inject(takeTerminal()) // the prompt owns the terminal now
 			defer activeEsc.Resume()
 			line, _ := stdin.ReadLine(fmt.Sprintf("%s%s [y/N] %s", green, q, reset))
 			s := strings.ToLower(strings.TrimSpace(line))
@@ -442,7 +456,7 @@ flags:
 		// Interactive commands (sudo, ssh) pump /dev/tty into the child; the
 		// Esc watcher must not race them for keystrokes.
 		con.SuspendInput = func() func() {
-			stdin.inject(activeEsc.Pause())
+			stdin.inject(takeTerminal())
 			return func() { activeEsc.Resume() }
 		}
 		// While a command owns the terminal the Esc watcher is paused, so the
@@ -458,7 +472,7 @@ flags:
 		// for read or write, and the answer is cached for the session. Neither
 		// -yes nor "a=always" silences it.
 		con.AskAccess = func(verb, path string) tools.Grant {
-			stdin.inject(activeEsc.Pause()) // the prompt owns the terminal now
+			stdin.inject(takeTerminal()) // the prompt owns the terminal now
 			defer activeEsc.Resume()
 			fmt.Printf("%scubcoder wants %s access outside the workspace:%s\n  %s\n",
 				yellow, strings.ToUpper(verb), reset, path)
@@ -483,7 +497,7 @@ flags:
 		con.AskChoice = func(question string, options []string) int {
 			events.Emit(hooks.Question, "", map[string]any{"question": question}) // F1
 			notifier.Notify("waiting for your answer")                            // F3
-			stdin.inject(activeEsc.Pause())
+			stdin.inject(takeTerminal())
 			defer activeEsc.Resume()
 			fmt.Printf("\n%s%s%s\n", yellow, question, reset)
 			for i, o := range options {
