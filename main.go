@@ -757,8 +757,8 @@ flags:
 	if isTerminal(os.Stdin) {
 		if restore, ok := makeRawInput(os.Stdin.Fd()); ok {
 			stdin.raw = true
-			fmt.Print(pasteOn)
-			cleanup := func() { fmt.Print(pasteOff); restore(); title.Clear() }
+			fmt.Print(pasteOn + kbdEnhOff)
+			cleanup := func() { fmt.Print(pasteOff + kbdEnhRestore); restore(); title.Clear() }
 			defer cleanup()
 			sigs := make(chan os.Signal, 1)
 			signal.Notify(sigs, os.Interrupt)
@@ -2191,6 +2191,19 @@ const (
 	pasteEnd   = "[201~"
 )
 
+// Enhanced-keyboard control sequences. A parent shell or prompt (e.g. starship)
+// may leave xterm's modifyOtherKeys and/or the kitty keyboard protocol enabled.
+// With those on, the terminal reports editing keys as CSI sequences (Enter as
+// "\033[13u" or "\033[27;1;13~") instead of bare bytes, so our byte-oriented
+// reader never sees the carriage return and the line never submits. We turn both
+// off while we own the terminal so keys arrive as plain bytes, and pop the kitty
+// entry we pushed on the way out. (Unknown-to-the-terminal sequences are ignored,
+// so this is safe everywhere.)
+const (
+	kbdEnhOff     = "\033[>4;0m\033[>0u" // modifyOtherKeys off; push kitty "legacy" flags
+	kbdEnhRestore = "\033[<u"            // pop the kitty entry pushed by kbdEnhOff
+)
+
 // lineReader reads one submission at a time. On a tty it runs in raw mode and
 // echoes keystrokes itself: a bracketed paste is treated as literal text whose
 // internal newlines are kept rather than submitting the line, which is what
@@ -2812,6 +2825,18 @@ func (lr *lineReader) ReadLine(prompt string) (string, error) {
 					deleteForward()
 				case "[13;2~", "[13;2u", "[27;2;13~": // Shift-Enter (xterm/kitty)
 					insert('\n')
+				case "[13u", "[13;1u", "[27;1;13~", "[27;13~": // plain Enter reported as CSI
+					// A terminal left in modifyOtherKeys / kitty keyboard mode reports
+					// Enter as a CSI sequence instead of a bare CR. kbdEnhOff should have
+					// turned that off, but handle it directly too so Enter always submits.
+					if oddTrailingBackslash(string(buf)) {
+						buf = buf[:len(buf)-1]
+						pos = len(buf)
+						insert('\n')
+					} else {
+						endInput()
+						return string(buf), nil
+					}
 				default:
 					// Terminals with the kitty keyboard protocol or xterm
 					// modifyOtherKeys report editing keys as CSI-u / CSI-~ sequences
