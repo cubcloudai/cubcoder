@@ -6,7 +6,43 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+// TestToplevelRefusesHomeRootedRepo guards the fix for a stray `git init` in
+// $HOME: cubcoder must not treat the home directory (or a subdir of it) as a
+// snapshot target, or `git add -A` would stage all of $HOME and hang the REPL.
+func TestToplevelRefusesHomeRootedRepo(t *testing.T) {
+	repo := gitInit(t)
+	top := strings.TrimSpace(gitOut(t, repo, "rev-parse", "--show-toplevel"))
+	t.Setenv("HOME", top)
+	t.Setenv("USERPROFILE", top) // os.UserHomeDir on Windows
+
+	if _, err := Toplevel(top); err == nil {
+		t.Fatal("Toplevel should refuse a repo rooted at $HOME")
+	}
+	if IsRepo(top) {
+		t.Fatal("IsRepo should be false for a repo rooted at $HOME")
+	}
+	sub := filepath.Join(top, "win")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Toplevel(sub); err == nil {
+		t.Fatal("Toplevel should refuse a subdir of a $HOME-rooted repo")
+	}
+}
+
+func TestGitTimeoutEnvOverride(t *testing.T) {
+	t.Setenv("CUBCODER_CHECKPOINT_TIMEOUT", "7")
+	if got := gitTimeout(); got != 7*time.Second {
+		t.Fatalf("gitTimeout = %s, want 7s", got)
+	}
+	t.Setenv("CUBCODER_CHECKPOINT_TIMEOUT", "bogus")
+	if got := gitTimeout(); got != 20*time.Second {
+		t.Fatalf("gitTimeout fallback = %s, want 20s", got)
+	}
+}
 
 func gitInit(t *testing.T) string {
 	t.Helper()

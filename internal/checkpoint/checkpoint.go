@@ -6,6 +6,7 @@ package checkpoint
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -52,10 +53,32 @@ func Toplevel(dir string) (string, error) {
 	if top == "" {
 		return "", ErrNotRepo
 	}
+	if isSensitiveRoot(top) {
+		// A git worktree rooted at $HOME or a filesystem root (usually a stray
+		// `git init`) would make `git add -A` stage the entire tree — gigabytes
+		// of caches and all — which hangs the REPL at checkpoint time. Treat it
+		// as not-a-repo so callers fall back to a shadow snapshot scoped to the
+		// working directory (with the heavy-tree excludes), or skip it entirely
+		// for a bare $HOME.
+		return "", ErrNotRepo
+	}
 	if _, err := git(top, nil, "rev-parse", "--verify", "HEAD"); err != nil {
 		return "", ErrNotRepo
 	}
 	return top, nil
+}
+
+// isSensitiveRoot reports whether top is a directory cubcoder must never
+// snapshot wholesale: the user's home directory or a filesystem root.
+func isSensitiveRoot(top string) bool {
+	clean := filepath.Clean(top)
+	if clean == filepath.Dir(clean) { // filesystem root ("/", "C:\")
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && clean == filepath.Clean(home) {
+		return true
+	}
+	return false
 }
 
 // CanCheckpoint reports whether dir can be snapshotted — either it is a git
@@ -322,16 +345,36 @@ func short(sha string) string {
 	return sha
 }
 
+// gitTimeout bounds every checkpoint git call so a pathological repo (for
+// example a stray worktree rooted at $HOME with gigabytes of untracked cache)
+// can never hang the REPL. Overridable with CUBCODER_CHECKPOINT_TIMEOUT
+// (whole seconds); 0 or unset uses the default.
+func gitTimeout() time.Duration {
+	if v := os.Getenv("CUBCODER_CHECKPOINT_TIMEOUT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 20 * time.Second
+}
+
 func git(dir string, extra []string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	timeout := gitTimeout()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = gitEnv(extra)
+	cmd.WaitDelay = 2 * time.Second // force-kill if git ignores the cancel
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	out := stdout.String()
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return out, fmt.Errorf("git %s timed out after %s", strings.Join(args, " "), timeout)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(out)
