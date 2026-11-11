@@ -33,6 +33,48 @@ func TestToplevelRefusesHomeRootedRepo(t *testing.T) {
 	}
 }
 
+// TestShadowSnapshotSkipsLargeFiles is the fix for cubcoder stalling in a plain
+// directory that holds a huge file (e.g. ~/win with a 6.6GB ISO): the shadow
+// snapshot must exclude oversized files so `git add -A` never tries to hash
+// them, while still snapshotting ordinary source.
+func TestShadowSnapshotSkipsLargeFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "big.iso"), make([]byte, 2<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUBCODER_CHECKPOINT_MAXFILE", "1") // 1 MB cap, so 2 MB file is skipped
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+
+	snap, err := Take(work, Ref("sess", 1), "cp")
+	if err != nil {
+		t.Fatalf("Take in a plain dir with a big file should succeed, got: %v", err)
+	}
+	abs, err := filepath.Abs(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitDir := filepath.Join(home, ".cubcoder", "checkpoints", hashPath(abs))
+	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + work}
+	out, err := git(work, env, "ls-tree", "-r", "--name-only", snap.Commit)
+	if err != nil {
+		t.Fatalf("ls-tree: %v", err)
+	}
+	if strings.Contains(out, "big.iso") {
+		t.Errorf("snapshot must skip the oversized file; tree:\n%s", out)
+	}
+	if !strings.Contains(out, "main.go") {
+		t.Errorf("snapshot should still include ordinary source; tree:\n%s", out)
+	}
+}
+
 func TestGitTimeoutEnvOverride(t *testing.T) {
 	t.Setenv("CUBCODER_CHECKPOINT_TIMEOUT", "7")
 	if got := gitTimeout(); got != 7*time.Second {

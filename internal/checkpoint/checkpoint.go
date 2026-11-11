@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,6 +127,79 @@ vendor/
 *.log
 `
 
+// shadowMaxFileSize is the per-file size cap for a shadow snapshot. A plain
+// directory can hold huge files (ISOs, videos, datasets) that have nothing to
+// do with editing; hashing them into a snapshot each turn stalls the REPL.
+// Files larger than this are excluded. Overridable with
+// CUBCODER_CHECKPOINT_MAXFILE (whole megabytes); 0 disables the cap.
+func shadowMaxFileSize() int64 {
+	if v := os.Getenv("CUBCODER_CHECKPOINT_MAXFILE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return int64(n) << 20
+		}
+	}
+	return 50 << 20 // 50 MB
+}
+
+// isHeavyDir matches the directory names in shadowHeavyExcludes so the size
+// scan can prune them instead of descending into gigabytes of cache.
+func isHeavyDir(name string) bool {
+	switch name {
+	case "node_modules", ".venv", "venv", "__pycache__", "target",
+		"build", "dist", ".cache", ".next", ".gradle", "vendor":
+		return true
+	}
+	return false
+}
+
+// escapeExclude turns a worktree-relative path into an anchored gitignore
+// pattern, escaping the glob metacharacters so an odd filename stays literal.
+// The leading "/" also keeps a name beginning with '#' or '!' from being read
+// as a comment or negation.
+func escapeExclude(rel string) string {
+	r := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
+	return "/" + r.Replace(filepath.ToSlash(rel))
+}
+
+// writeShadowExclude writes the shadow repo's info/exclude: the heavy-tree
+// defaults plus an entry for every file over the size cap, so `git add -A`
+// never tries to hash a giant file. It is refreshed on every snapshot because
+// a large file can appear at any time. Scan errors are swallowed — a missing
+// exclude only means a slower snapshot, never a broken one.
+func writeShadowExclude(gitDir, workTree string) {
+	var b strings.Builder
+	b.WriteString(shadowHeavyExcludes)
+	if cap := shadowMaxFileSize(); cap > 0 {
+		_ = filepath.WalkDir(workTree, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir // unreadable dir: skip, don't abort
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if path == workTree {
+					return nil
+				}
+				if n := d.Name(); n == ".git" || isHeavyDir(n) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if info, err := d.Info(); err == nil && info.Mode().IsRegular() && info.Size() > cap {
+				if rel, err := filepath.Rel(workTree, path); err == nil {
+					b.WriteString(escapeExclude(rel))
+					b.WriteByte('\n')
+				}
+			}
+			return nil
+		})
+	}
+	infoDir := filepath.Join(gitDir, "info")
+	_ = os.MkdirAll(infoDir, 0o755)
+	_ = os.WriteFile(filepath.Join(infoDir, "exclude"), []byte(b.String()), 0o644)
+}
+
 // ensureShadow returns (creating if needed) the shadow GIT_DIR for abs, with a
 // baseline empty commit so HEAD exists and a default exclude for heavy trees.
 func ensureShadow(abs string) (string, error) {
@@ -136,7 +210,8 @@ func ensureShadow(abs string) (string, error) {
 	gitDir := filepath.Join(home, ".cubcoder", "checkpoints", hashPath(abs))
 	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + abs}
 	if _, err := git(abs, env, "rev-parse", "--verify", "HEAD"); err == nil {
-		return gitDir, nil // already initialized
+		writeShadowExclude(gitDir, abs) // refresh: a big file may have appeared since
+		return gitDir, nil              // already initialized
 	}
 	if err := os.MkdirAll(gitDir, 0o700); err != nil {
 		return "", err
@@ -144,7 +219,7 @@ func ensureShadow(abs string) (string, error) {
 	if _, err := git(abs, env, "init", "-q"); err != nil {
 		return "", fmt.Errorf("shadow init: %w", err)
 	}
-	_ = os.WriteFile(filepath.Join(gitDir, "info", "exclude"), []byte(shadowHeavyExcludes), 0o644)
+	writeShadowExclude(gitDir, abs)
 	// A root commit of the empty index gives HEAD a baseline to parent on.
 	if _, err := git(abs, env, "commit", "--allow-empty", "-m", "cubcoder baseline"); err != nil {
 		return "", fmt.Errorf("shadow baseline: %w", err)
